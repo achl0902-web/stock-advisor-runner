@@ -172,6 +172,14 @@ class Publisher:
         branch = BOARD if target == "board" else HEAT
         old = self.fetch(branch)
         before = read_tree(self.stage, old, branch)
+        if target in ("kr", "us") and set(before[MAPS["universe"]]) == {"built_at"}:
+            # Bootstrap in a separate, leased commit. A market unit may change only its own file.
+            status = self.publish("universe")
+            if status != "published":
+                return "blocked (universe initialization failed)"
+            old = self.fetch(branch)
+            before = read_tree(self.stage, old, branch)
+            check(before[MAPS["universe"]].get("schema") == 1)
         problem = self.collect(target)
         if problem:
             return "blocked (" + problem + ")"
@@ -218,9 +226,23 @@ def validate(repo, before, old, new, target):
         path = MAPS[target]
         check(git(repo, "diff", "--name-only", old, new) == path)  # never touch the other market
         field = "built_at" if target == "universe" else "collected_at"
-        check(when(after[path][field]) > when(before[path][field]))
-        if target != "universe":
-            check(after[path]["trade_date"] >= before[path]["trade_date"])
+        prior, current = before[path], after[path]
+        stamp = when(current[field])
+        if target == "universe":
+            check(stamp > when(prior[field]))
+            check(current["schema"] == 1 and current["indexes"] and current["securities"])
+            return
+        market = target.upper()
+        check(current["market"] == market and current["schema"] == 3)
+        check(current["session"] in ("open", "closed") and current["indexes"] and current["securities"])
+        check(datetime.strptime(current["trade_date"], "%Y-%m-%d").date().isoformat() == current["trade_date"])
+        start = when(current["collected_from"])
+        check(start <= stamp)
+        if prior != {"market": market}:
+            check(prior["market"] == market and start > when(prior[field]))
+            check(current["trade_date"] >= prior["trade_date"])
+            if current["trade_date"] == prior["trade_date"] and prior["session"] == "closed":
+                check(current["session"] == "closed")
 
 
 def main(target):
