@@ -95,6 +95,8 @@ class Publisher:
     # --- private source checkout ------------------------------------------------------
     def checkout(self):
         git(self.root, "init", "-q", "-b", "main")
+        # tools.manual refuses to run unless origin is the official private repository.
+        git(self.root, "remote", "add", "origin", "https://github.com/" + SOURCE + ".git")
         # Full history: the valuation history replays config/accounts.json changes.
         git(self.root, "fetch", "--no-tags", self.source, "refs/heads/main", token=self.reader)
         self.pin = git(self.root, "rev-parse", "FETCH_HEAD")
