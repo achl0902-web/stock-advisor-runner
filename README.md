@@ -14,7 +14,7 @@ web ── dispatch publish.yml (target=refresh) ──▶ stock-advisor-runner 
 
 ## What runs
 
-`.github/workflows/publish.yml`, one job at a time (`concurrency: publish`), and `.github/workflows/kis-token.yml`.
+`.github/workflows/publish.yml`, one job at a time (`concurrency: publish`), `.github/workflows/kis-token.yml`, and `.github/workflows/calendar.yml` (below).
 
 | target | units | when |
 | --- | --- | --- |
@@ -47,6 +47,32 @@ nothing. A run that hits an error during renewal fails (`kis: blocked`); a close
 The public log shows only `unit: published | unchanged | blocked (reason)`. The reason is the
 fixed text that `tools.manual` prints after `보류:`; collector output is never printed.
 
+## Market calendar
+
+`.github/workflows/calendar.yml` (`concurrency: calendar`, 06:42 and 18:42 KST) runs
+`scripts/market_calendar.py`, which publishes the `market-calendar` branch of `stock-advisor-data`:
+
+1. Reads `calendar.pin`, the reviewed `stock-advisor` commit to run. It must be on `main`
+   (otherwise `calendar: blocked (pin not on main)`). Changing the pin is a reviewed change to
+   this repository; daily data needs none.
+2. Fetches `main` and the `event-candidates` branch once. Code comes from the pin; data files
+   (`config/*.json`, `reports/disclosure_state.json`, `etfwatch/data/*`) from that `main` commit;
+   candidates from `candidates.json` on that `event-candidates` commit, with its commit time
+   (stale after 48 hours). Later pushes to either branch do not affect the run.
+3. Installs `.github/events.lock` with hashes and runs `python -m advisor.events` with the
+   previous `events.json` (on the first run, `reports/events.json` of the snapshot). The child
+   gets `DART_API_KEY` only, no GitHub token, and its output is discarded.
+4. Publishes `events.json`, `audit.json` (candidate checks), `candidates.json` (the bytes used)
+   and `manifest.json` (`approved_source_sha`, `data_sha`, `candidate_sha`,
+   `candidate_committed_at`, `previous_commit`, `published_at`, file digests) as one commit whose
+   parent is the branch head read at the start. The push has no force, so a concurrent update
+   makes it fail (`push refused`) instead of overwriting; history is kept.
+
+A failing source does not block publication: `events.json` records it under `sources` (`stale`
+keeps earlier rows and `last_ok_at`, `unavailable` means no earlier data). A collector failure,
+invalid output, a missing lock or a refused push publishes nothing and fails the run; the web
+warns when `manifest.json` is older than 36 hours.
+
 ## Settings
 
 Environment `publication` (deployment branch: main):
@@ -54,5 +80,6 @@ Environment `publication` (deployment branch: main):
 - `SOURCE_READ`: fine-grained token, `stock-advisor` only, Contents read.
 - `DATA_WRITE`: fine-grained token, `stock-advisor-data` only, Contents read and write.
 - `KIS_APP_KEY`, `KIS_APP_SECRET`.
+- `DART_API_KEY`: used only by `calendar.yml`.
 
-To stop collection, disable the workflow in the Actions tab. To stop token renewal, disable `kis-token`.
+To stop collection, disable the workflow in the Actions tab. To stop token renewal, disable `kis-token`. To stop the calendar, disable `calendar`.
