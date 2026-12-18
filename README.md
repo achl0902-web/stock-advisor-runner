@@ -17,3 +17,10 @@ python -I -B scripts/synthetic_runner.py --target all
 6. To stop, clear both variables, cancel outstanding runs and revoke deployment credentials. Reconcile the newest validated trees before routing clients back to the original store.
 
 Private application code is checked out only on the ephemeral runner. The subprocess receives the vendor key pair, without GitHub tokens in its environment. The supervisor and child share an OS user, so this is not a sandbox for untrusted code. Outputs are checked before pushing with a lease. No private logs, artifacts or caches are uploaded. Workflow names, targets, timing and conclusion are public. Do not enable until project usage, permissions and resource limits are reviewed.
+
+
+## Single-request publication
+
+An owner dispatch of `board.yml` on `main` with `{"target":"refresh"}` runs the existing board (quotes **and** valuation history), KR and US collectors, sequentially inside one isolated job. No input keeps the existing board-only behavior; schedules, activation flags and the dedicated heatmap workflow are unchanged. Full refresh uses one reviewed checkout, one dependency install and the private manual collector's per-checkout encrypted vendor-token cache; nothing is uploaded as a cache or artifact.
+
+Each data unit is validated separately against the latest private destination, then published with a branch lease. Board and its valuation history still commit together. A blocked unit retains its previous valid snapshot; siblings can still advance. An unchanged closed-market heatmap does not count as a new observation. The public log contains the fixed target and status only (`published`, `unchanged`, `blocked`), never raw collector output; an incomplete run exits unsuccessfully. Consumers should read the private destination receipts rather than treating a successful workflow or its finish time as a new quote.
