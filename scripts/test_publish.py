@@ -27,6 +27,7 @@ def heat(stamp):
 class Publication(unittest.TestCase):
     def setUp(self):
         self.prepared = self.enterContext(patch.object(p, "prepare"))
+        self.auth = self.enterContext(patch.object(p, "ensure_auth"))
         self.dir = Path(self.enterContext(TemporaryDirectory()))
         self.src, self.data = self.dir/"src", self.dir/"data"
         self.src.mkdir()
