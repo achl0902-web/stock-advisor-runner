@@ -16,7 +16,7 @@ class State(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(k, "now", return_value=NOW))
         self.provider = self.enterContext(patch.object(k, "request_token"))
-        self.baseline = k.make_baseline("2026-12-18T11:47:00+09:00", KEY, SECRET)
+        self.baseline = k.make_baseline("2026-12-18T11:48:00+09:00", KEY, SECRET)
         self.state = k.unseal(self.baseline, KEY, SECRET)
 
     def test_guard_until_24_hours_and_expiration_and_buffer(self):
@@ -85,7 +85,7 @@ class Coordinator(unittest.TestCase):
         file.parent.mkdir(parents=True)
         file.write_text("EXTERNAL_TOKEN_ONLY = True\n")
         self.enterContext(patch.object(k,"now",return_value=NOW))
-        self.baseline = k.make_baseline("2026-12-18T11:47:00+09:00",KEY,SECRET)
+        self.baseline = k.make_baseline("2026-12-18T11:48:00+09:00",KEY,SECRET)
         self.provider = self.enterContext(patch.object(k,"request_token"))
         self.enterContext(patch.object(p,"helper",side_effect=lambda root,action,blob:k.operate(action,blob,KEY,SECRET)))
 

@@ -17,7 +17,8 @@ from cryptography.fernet import Fernet
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
 BLOCK = timedelta(minutes=2)
-BEFORE = datetime(2026, 12, 19, 2, 49, tzinfo=UTC)
+BEFORE = datetime(2026, 12, 19, 2, 50, tzinfo=UTC)
+RECOVERY_END = datetime(2026, 12, 18, 8, 23, tzinfo=UTC)  # 17:23 KST; strict end.
 SESSION = timedelta(hours=24)
 MIN_REUSE = timedelta(minutes=30)
 MAX_BLOB = 32000
@@ -61,7 +62,7 @@ def state_doc(state, key, secret):
     kind = state["status"]
     common = {"version", "app_key_hash", "status", "last_attempt"}
     require(set(state) == common | ({"cache", "expires_at"} if kind == "ready" else set())
-            and kind in ("ready", "reserved", "baseline"))
+            and kind in ("ready", "reserved", "recovery_reserved", "baseline"))
     require(timestamp(state["last_attempt"]) <= now())
     if kind == "ready":
         expires = timestamp(state["expires_at"])
@@ -121,13 +122,18 @@ def operate(action, blob, key, secret):
         require(plan(state, at) == "reserve")
         reserved = {"version": 1, "app_key_hash": key_id(key), "status": "reserved", "last_attempt": at.isoformat()}
         return {"state": seal(reserved, key, secret)}
-    require(action == "issue" and state["status"] == "reserved"
-            and at >= BEFORE and timedelta(0) <= at - timestamp(state["last_attempt"]) <= BLOCK)
+    require(timedelta(0) <= at - timestamp(state["last_attempt"]) <= BLOCK)
+    if action == "recover":
+        require(state["status"] == "recovery_reserved" and at < RECOVERY_END)
+        min_remaining = timedelta(hours=17)
+    else:
+        require(action == "issue" and state["status"] == "reserved" and at >= BEFORE)
+        min_remaining = timedelta(hours=23)
     body = request_token(key, secret)
     token = body["access_token"]
     require(isinstance(token, str) and 0 < len(token) < 12000)
     expires = datetime.strptime(body["access_token_token_expired"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
-    require(at + timedelta(hours=23) <= expires <= now() + SESSION + BLOCK)
+    require(at + min_remaining <= expires <= now() + SESSION + BLOCK)
     cache = fernet("kis-token:", secret).encrypt(json.dumps(
         {"token": token, "app_key_hash": key_id(key), "expires_at": expires.isoformat()}).encode()).decode("ascii")
     ready = dict(state, status="ready", expires_at=expires.isoformat(), cache=cache)
@@ -135,10 +141,20 @@ def operate(action, blob, key, secret):
 
 
 def make_baseline(last_verified_attempt, key, secret):
-    """One-time initial enrollment, never called by a publication workflow."""
+    """One-time initial enrollment, never called by a data collection workflow."""
     at = timestamp(last_verified_attempt)
     require(at >= BEFORE - SESSION - BLOCK and at <= now())
     return seal({"version": 1, "app_key_hash": key_id(key), "status": "baseline",
+                 "last_attempt": at.isoformat()}, key, secret)
+
+
+def make_recovery_reservation(last_verified_attempt, key, secret):
+    """Date-bounded recovery, enabled only via a deliberately selected owner dispatch."""
+    at = now()
+    require(BEFORE - SESSION - BLOCK <= timestamp(last_verified_attempt) <= at < RECOVERY_END)
+    # Daily cooldown starts from the conservative time of this request/reservation
+    # even when the provider returns a previously issued bearer.
+    return seal({"version": 1, "app_key_hash": key_id(key), "status": "recovery_reserved",
                  "last_attempt": at.isoformat()}, key, secret)
 
 

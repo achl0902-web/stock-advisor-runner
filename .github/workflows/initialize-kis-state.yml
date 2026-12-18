@@ -1,0 +1,48 @@
+name: Initialize KIS state
+run-name: Prepare private KIS state
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Use baseline for NO provider request. Select recover only for the authorized one-time KIS request."
+        type: choice
+        options: [baseline, recover]
+        default: baseline
+        required: true
+      latest_verified_attempt_kst:
+        description: "Latest verified KIS attempt, KST, e.g. 2026-12-18T11:48:00+09:00. Do not enter secrets."
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: publication-kis-bootstrap
+  cancel-in-progress: false
+jobs:
+  seed:
+    if: >-
+      github.repository == 'achl0902-web/stock-advisor-runner' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      github.actor == 'achl0902-web' && github.triggering_actor == github.actor &&
+      github.run_attempt == '1' && vars.PUBLICATION_MODE == 'kis-bootstrap'
+    runs-on: ubuntu-latest
+    environment: publication
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Prepare encrypted private state
+        env:
+          KIS_INITIALIZE_MODE: ${{ inputs.mode }}
+          PUBLICATION_MODE: ${{ vars.PUBLICATION_MODE }}
+          LATEST_VERIFIED_ATTEMPT_KST: ${{ inputs.latest_verified_attempt_kst }}
+          APPROVED_SHA: ${{ secrets.APPROVED_SHA }}
+          SOURCE_READ: ${{ secrets.SOURCE_READ }}
+          DATA_WRITE: ${{ secrets.DATA_WRITE }}
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python -I -B scripts/initialize_kis.py
