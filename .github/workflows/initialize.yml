@@ -1,0 +1,35 @@
+name: initialize
+run-name: Initialize data branches
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: publication-initialize
+  cancel-in-progress: false
+jobs:
+  seed:
+    if: >-
+      github.repository == 'achl0902-web/stock-advisor-runner' &&
+      github.ref == 'refs/heads/main' && github.actor == 'achl0902-web' &&
+      github.triggering_actor == github.actor && github.run_attempt == '1' &&
+      vars.PUBLICATION_MODE == 'initialize' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && vars.PUBLICATION_SCHEDULE == 'enabled'))
+    runs-on: ubuntu-latest
+    environment: publication
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Publish validated snapshots
+        env:
+          TARGET: bootstrap
+          APPROVED_SHA: ${{ secrets.APPROVED_SHA }}
+          SOURCE_READ: ${{ secrets.SOURCE_READ }}
+          DATA_WRITE: ${{ secrets.DATA_WRITE }}
+        run: python -I -B scripts/publish.py "$TARGET"
