@@ -133,26 +133,70 @@ def send(root, url, token, changes):
         check(head(root, url, branch, token) == oid)
 
 
+BUNDLE = ("board", "kr", "us")
+
+
+def runtime(root):
+    # Inside the private checkout's .git: not tracked, uploaded or reused across jobs.
+    return root / ".git" / "collection-runtime"
+
+
+def prepare(root):
+    work = runtime(root)
+    (work / "home").mkdir(mode=0o700, parents=True)
+    venv = work / "venv"
+    env = dict(clean_env(), HOME=str(work / "home"), TZ="Asia/Seoul")
+    for args in ([sys.executable, "-m", "venv", str(venv)],
+                 [str(venv / "bin/python"), "-m", "pip", "install", "--disable-pip-version-check",
+                  "--no-cache-dir", "--only-binary=:all:", "--require-hashes", "-r", ".github/board.lock"]):
+        subprocess.run(args, cwd=root, env=env, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=180)
+
+
 def collect(root, target, pin):
-    env = clean_env()
+    work = runtime(root)
+    env = dict(clean_env(), ADVISOR_STAGE_SHA=pin, HOME=str(work / "home"), TZ="Asia/Seoul")
     for key in ("KIS_APP_KEY", "KIS_APP_SECRET", "GITHUB_REPOSITORY", "GITHUB_REF",
                 "GITHUB_EVENT_NAME", "GITHUB_ACTIONS"):
         env[key] = os.environ[key]
-    env.update(ADVISOR_STAGE_SHA=pin, HOME=str(root.parent / "home"), TZ="Asia/Seoul")
-    Path(env["HOME"]).mkdir()
-    venv = root.parent / "venv"
-    def run(*argv):
-        subprocess.run(argv, cwd=root, env=env, check=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-    run(sys.executable, "-m", "venv", str(venv))
-    python = str(venv / "bin/python")
-    run(python, "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir",
-        "--only-binary=:all:", "--require-hashes", "-r", ".github/board.lock")
-    run(python, "-B", "-m", "tools.manual", target, "--publish")
+    # All three children use the pinned manual runner's private, encrypted token cache.
+    # Bound an individual source stall. Kill descendants before moving to the next stage.
+    import signal
+    with subprocess.Popen([str(work / "venv/bin/python"), "-B", "-m", "tools.manual", target, "--publish"],
+                          cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as child:
+        try:
+            check(child.wait(timeout={"board": 540, "kr": 180, "us": 840, "universe": 540}[target]) == 0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            raise
+
+
+def publish_one(root, stage, target, pin, source, data, reader, writer):
+    branch = BOARD if target == "board" else HEAT
+    ref = "refs/heads/" + branch
+    # Re-seed from the latest destination, even after a sibling mutated only local staging.
+    # Export uses orphan roots, so a fast-forward fetch would reject a valid published sibling.
+    git(stage, "fetch", "--no-tags", data, "+" + ref + ":" + ref, token=writer)
+    old = git(stage, "rev-parse", ref)
+    inspect_tree(stage, old, branch)
+    collect(root, target, pin)
+    new = git(stage, "rev-parse", ref)
+    check(head(root, source, "main", reader) == pin)
+    if new == old:
+        check(target in ("kr", "us") and head(root, data, branch, writer) == old)
+        return "unchanged"
+    validate(stage, old, new, target)
+    send(stage, data, writer, {branch: (old, new)})
+    return "published"
 
 
 def execute(root, target, pin, source, data, reader, writer):
-    check(target in ("bootstrap", "board", *MAPS) and SHA.fullmatch(pin))
+    check(target in ("bootstrap", "board", "refresh", *MAPS) and SHA.fullmatch(pin))
     git(root, "init", "-q", "-b", "main")
     git(root, "remote", "add", "origin", source)
     check(head(root, source, "main", reader) == pin)
@@ -171,19 +215,20 @@ def execute(root, target, pin, source, data, reader, writer):
     git(root, "checkout", "--detach", pin)
     stage = root / ".git/publication.git"
     git(root, "init", "--bare", str(stage))
-    branch = BOARD if target == "board" else HEAT
-    ref = "refs/heads/" + branch
-    git(stage, "fetch", "--no-tags", data, ref + ":" + ref, token=writer)
-    old = git(stage, "rev-parse", ref)
-    inspect_tree(stage, old, branch)
-    collect(root, target, pin)
-    new = git(stage, "rev-parse", ref)
-    check(head(root, source, "main", reader) == pin)
-    if new == old:
-        check(target in ("kr", "us") and head(root, data, branch, writer) == old)
-        return
-    validate(stage, old, new, target)
-    send(stage, data, writer, {branch: (old, new)})
+    prepare(root)
+    if target != "refresh":
+        return publish_one(root, stage, target, pin, source, data, reader, writer)
+    statuses = []
+    for child_target in BUNDLE:
+        # A changed source pin invalidates the entire run, not just a single dataset.
+        check(head(root, source, "main", reader) == pin)
+        try:
+            status = publish_one(root, stage, child_target, pin, source, data, reader, writer)
+        except Exception:
+            status = "blocked"  # Never emit exception strings, provider output or private paths.
+        print(child_target + ": " + status, flush=True)
+        statuses.append(status)
+    check("blocked" not in statuses)
 
 
 def main(target):
@@ -193,6 +238,7 @@ def main(target):
     check(e["GITHUB_EVENT_NAME"] in ("workflow_dispatch", "schedule"))
     check(e["GITHUB_ACTOR"] == OWNER and e["GITHUB_TRIGGERING_ACTOR"] == OWNER)
     check(e["GITHUB_RUN_ATTEMPT"] == "1" and e.get("RUNNER_DEBUG", "0") == "0")
+    check(target != "refresh" or e["GITHUB_EVENT_NAME"] == "workflow_dispatch")
     reader, writer = e["SOURCE_READ"], e["DATA_WRITE"]
     check(reader and writer and reader != writer)
     source = endpoint(PROJECT, reader)

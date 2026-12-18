@@ -26,6 +26,7 @@ def heat(stamp):
 
 class Publication(unittest.TestCase):
     def setUp(self):
+        self.prepared = self.enterContext(patch.object(p, "prepare"))
         self.dir = Path(self.enterContext(TemporaryDirectory()))
         self.src, self.data = self.dir/"src", self.dir/"data"
         self.src.mkdir()
@@ -52,7 +53,7 @@ class Publication(unittest.TestCase):
     def update(self, root, target, pin):
         branch = p.BOARD if target == "board" else p.HEAT
         stage = root/".git/publication.git"
-        work = root/".git"/"output"
+        work = root/".git"/("output-"+target)
         p.git(root, "clone", "-b", branch, str(stage), str(work))
         changes = {p.SNAP:snapshot(NOW), p.WORTH:worth(NOW)} if branch == p.BOARD else {p.MAPS[target]:heat(NOW)}
         for path, doc in changes.items():
@@ -77,6 +78,99 @@ class Publication(unittest.TestCase):
         for key in ("kr","us"):
             self.assertEqual(p.inspect_tree(self.data, p.HEAT, p.HEAT)[p.MAPS[key]], heat(NOW))
         self.assertEqual(p.git(self.data, "rev-list", "--count", p.BOARD), "1")
+
+    def test_combined_publication_and_runtime_once(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        calls = []
+        def update(root, target, pin):
+            calls.append((root, target))
+            self.update(root, target, pin)
+        out = StringIO()
+        with patch.object(p, "collect", update), redirect_stdout(out):
+            self.call("refresh")
+        self.prepared.assert_called_once()
+        self.assertEqual(len({root for root,_ in calls}), 1)
+        self.assertEqual([target for _,target in calls], ["board","kr","us"])
+        self.assertEqual(out.getvalue().splitlines(), ["board: published","kr: published","us: published"])
+        docs = p.inspect_tree(self.data, p.BOARD, p.BOARD)
+        self.assertEqual(docs[p.SNAP]["asof"], NOW)
+        self.assertEqual(docs[p.WORTH]["asof"], worth(NOW)["asof"])
+        maps = p.inspect_tree(self.data,p.HEAT,p.HEAT)
+        self.assertEqual((maps[p.MAPS["kr"]],maps[p.MAPS["us"]]), (heat(NOW),heat(NOW)))
+        self.assertEqual(maps[p.MAPS["universe"]],heat(OLD))
+
+    def test_blocked_board_and_local_kr_failure_do_not_block_or_pollute_us(self):
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        def partial(root, target, pin):
+            self.update(root,target,pin)
+            if target in ("board", "kr"):
+                raise RuntimeError("private-fixture-credential")
+        out = StringIO()
+        with patch.object(p, "collect", partial), redirect_stdout(out), redirect_stderr(out), self.assertRaises(ValueError):
+            self.call("refresh")
+        self.assertEqual(out.getvalue().splitlines(), ["board: blocked","kr: blocked","us: published"])
+        docs = p.inspect_tree(self.data,p.BOARD,p.BOARD)
+        self.assertEqual(docs[p.SNAP]["asof"], OLD)
+        self.assertEqual(docs[p.WORTH]["asof"], worth(OLD)["asof"])
+        maps = p.inspect_tree(self.data,p.HEAT,p.HEAT)
+        self.assertEqual((maps[p.MAPS["kr"]],maps[p.MAPS["us"]]),(heat(OLD),heat(NOW)))
+
+    def test_no_change_report_is_not_a_new_observation(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        def noop(root, target, pin):
+            if target == "board":
+                self.update(root,target,pin)
+        out = StringIO()
+        before = p.git(self.data, "rev-parse", p.HEAT)
+        with patch.object(p, "collect", noop), redirect_stdout(out):
+            self.call("refresh")
+        self.assertEqual(out.getvalue().splitlines(), ["board: published","kr: unchanged","us: unchanged"])
+        self.assertEqual(p.git(self.data, "rev-parse", p.HEAT), before)
+
+    def test_concurrent_winner_preserved_and_us_started_from_it(self):
+        from io import StringIO
+        from contextlib import redirect_stdout
+        def collision(root, target, pin):
+            self.update(root,target,pin)
+            if target == "kr":
+                old = p.git(self.data, "rev-parse", p.HEAT)
+                tree = p.git(self.data, "rev-parse", p.HEAT+"^{tree}")
+                other = p.git(self.data,"commit-tree",tree,"-m","another producer")
+                p.git(self.data,"update-ref","refs/heads/"+p.HEAT,other,old)
+        out = StringIO()
+        with patch.object(p,"collect",collision), redirect_stdout(out),self.assertRaises(ValueError):
+            self.call("refresh")
+        self.assertEqual(out.getvalue().splitlines(),["board: published","kr: blocked","us: published"])
+        maps = p.inspect_tree(self.data,p.HEAT,p.HEAT)
+        self.assertEqual((maps[p.MAPS["kr"]],maps[p.MAPS["us"]]),(heat(OLD),heat(NOW)))
+
+    def test_real_child_command_env_has_no_github_credentials_or_logs(self):
+        keys = ("KIS_APP_SECRET","KIS_APP_KEY","GITHUB_REPOSITORY","GITHUB_REF",
+                "GITHUB_EVENT_NAME","GITHUB_ACTIONS","DATA_WRITE","SOURCE_READ","GITHUB_TOKEN")
+        with patch.dict(os.environ,dict.fromkeys(keys,"fixture")), patch.object(p.subprocess,"Popen") as cmd:
+            cmd.return_value.__enter__.return_value.wait.return_value = 0
+            for target in ("board","kr","us"):
+                p.collect(self.src,target,self.pin)
+                args, kw = cmd.call_args
+                self.assertEqual(args[0][1:], ["-B","-m","tools.manual",target,"--publish"])
+                self.assertEqual(kw["cwd"],self.src)
+                self.assertTrue(str(args[0][0]).startswith(str(self.src/".git")))
+                for key in ("DATA_WRITE","SOURCE_READ","GITHUB_TOKEN"):
+                    self.assertNotIn(key,kw["env"])
+                for stream in ("stdin","stdout","stderr"):
+                    self.assertEqual(kw[stream],p.subprocess.DEVNULL)
+
+    def test_dispatch_contract_preserves_schedule_defaults(self):
+        w = (Path(__file__).resolve().parent.parent/".github/workflows/board.yml").read_text()
+        self.assertEqual([line.strip() for line in w.splitlines() if "cron:" in line],
+                         ['- cron: "'+cron+'"' for cron in ("10 0 * * 1-5","40 6 * * 1-5","40 14 * * 1-5","10 21 * * 1-5")])
+        self.assertIn("options: [board, refresh]",w)
+        self.assertIn("default: board",w)
+        self.assertIn("vars.PUBLICATION_SCHEDULE == 'enabled'",w)
+        self.assertIn("TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'board' }}",w)
 
     def test_wrong_source_or_target_denied(self):
         for target, pin in [("board","0"*40), ("../other",self.pin)]:
