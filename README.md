@@ -14,13 +14,20 @@ web ── dispatch publish.yml (target=refresh) ──▶ stock-advisor-runner 
 
 ## What runs
 
-`.github/workflows/publish.yml`, one job at a time (`concurrency: publish`).
+`.github/workflows/publish.yml`, one job at a time (`concurrency: publish`), and `.github/workflows/kis-token.yml`.
 
 | target | units | when |
 | --- | --- | --- |
 | `refresh` | board, kr, us | web "새로 불러오기"; 15:45 KST and after the US close |
 | `board` / `kr` / `us` | that unit | manual |
 | `universe` | index membership | 07:30 KST, Sun–Thu UTC |
+| `token` | none (shared KIS token only) | `kis-token.yml`, every 30 minutes (:07, :37) |
+
+`kis-token.yml` runs `publish.py token` in its own concurrency group. It fetches only the latest
+`stock-advisor` commit (for the hash-pinned lock file) and renews the shared token once its
+window opens, so private watchers reading `kis-auth-state` are without a valid token for at most
+about 30 minutes instead of until the next publish run. Most runs print `kis: ready` and write
+nothing. A run that hits an error during renewal fails (`kis: blocked`); a closed window is `kis: waiting`.
 
 `scripts/publish.py`:
 
@@ -48,4 +55,4 @@ Environment `publication` (deployment branch: main):
 - `DATA_WRITE`: fine-grained token, `stock-advisor-data` only, Contents read and write.
 - `KIS_APP_KEY`, `KIS_APP_SECRET`.
 
-To stop collection, disable the workflow in the Actions tab.
+To stop collection, disable the workflow in the Actions tab. To stop token renewal, disable `kis-token`.
