@@ -47,14 +47,14 @@ On migration, confirm the latest actual issuance or ambiguous attempt and
 drain every legacy issuer. In the existing protected environment, approve
 the current cache-only private source's exact main SHA. Leave schedules off
 and set `PUBLICATION_MODE=kis-bootstrap` only for initialization. Manually
-dispatch **Initialize KIS state** from main as the repository owner. Supply
+dispatch **Initialize KIS state** from main as the repository owner. Choose `baseline` for a no-call initialization and supply
 only the latest verified attempt in KST using
 `YYYY-MM-DDTHH:MM:SS+09:00`; workflow inputs are not a place for secrets.
 When using this migration's 2026-12-18 incident floor, use 11:48:00 KST or
 later, whichever safely bounds all actual attempts. If verification is
 ambiguous, leave the runner off.
 
-The workflow reuses the existing secret environment and creates only the
+In baseline mode the workflow reuses the existing secret environment and creates only the
 encrypted `kis-auth-state` branch if absent. It never requests a provider
 token, publishes market data, overwrites an existing state, or enables live
 mode. Clear the variable after verified completion. A separate live
@@ -63,6 +63,19 @@ authorization is required. Earliest new issuance in this rollout is
 requires it. A verified existing cache can still be prepared offline using
 `kis_state.make_import(last_verified_attempt, ciphertext, key, secret)`;
 never replace an existing auth branch or reseed a blocked reservation.
+
+A separately selected `recover` mode is available solely for the one
+explicitly authorized 2026-12-18 recovery. The official [KIS sample](https://github.com/koreainvestment/open-trading-api/blob/main/examples_user/kis_auth.py)
+documents reuse of an existing token on a request within six hours and an
+alert on each request. Before 17:23 KST on that date, a confirmed create-only
+encrypted reservation permits one KIS request, never a retry. It stores the
+authenticated response immediately; timeout, refusal, invalid response or
+save ambiguity leaves issuance blocked. An existing auth branch prevents
+recovery. This exception does not shorten normal issuance, which still
+waits at least 24 hours plus the margin from the recovery attempt, as
+well as actual provider expiry. No browser, schedule or ordinary refresh
+can use this path. After the deadline remove the disabled recovery choice
+during maintenance; never reset the auth branch.
 
 Where available, protect the auth branch against force push/delete to prevent
 replaying earlier state. Normal coordinator updates are fast-forward with a

@@ -1,4 +1,4 @@
-"""Create a one-time encrypted baseline. No KIS request or market-data publication."""
+"""Create the private auth state once; no market-data collection or publication."""
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -33,22 +33,22 @@ def validate_attempt(value):
     return dt.isoformat()
 
 
-def seal_in_venv(root, at):
+def seal_in_venv(root, at, mode):
     work = p.runtime(root)
     env = dict(p.clean_env(), HOME=str(work / "home"))
     for name in ("KIS_APP_KEY", "KIS_APP_SECRET"):
         env[name] = os.environ[name]
-    # This fixed child invocation exposes only the baseline encoder, not the
-    # normal kis_state command or any of its issuer actions.
+    # Fixed local encoders; neither child can contact the provider.
     result = subprocess.run(
-        [str(work / "venv/bin/python"), "-I", "-B", str(Path(__file__).resolve()), "--seal"],
+        [str(work / "venv/bin/python"), "-I", "-B", str(Path(__file__).resolve()),
+         "--seal" if mode == "baseline" else "--reserve-recovery"],
         input=at.encode("ascii"), env=env, cwd=root, timeout=20, check=True,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     return p.encrypted(result.stdout.decode("ascii"))
 
 
-def seed(root, pin, source, data, reader, writer, at):
-    p.check(p.SHA.fullmatch(pin))
+def seed(root, pin, source, data, reader, writer, at, mode="baseline"):
+    p.check(mode in ("baseline", "recover") and p.SHA.fullmatch(pin))
     p.git(root, "init", "-q", "-b", "main")
     p.check(not p.head(root, data, p.AUTH_BRANCH, writer))
     p.check(p.head(root, source, "main", reader) == pin)
@@ -57,7 +57,7 @@ def seed(root, pin, source, data, reader, writer, at):
     p.git(root, "checkout", "--detach", pin)
     p.requires_external_auth(root)
     p.prepare(root)
-    ciphertext = seal_in_venv(root, validate_attempt(at))
+    ciphertext = seal_in_venv(root, validate_attempt(at), mode)
     p.check(p.head(root, source, "main", reader) == pin)
     blob = p.git(root, "hash-object", "-w", "--stdin", input=ciphertext.encode("ascii"))
     p.check(p.SHA.fullmatch(blob))
@@ -68,6 +68,14 @@ def seed(root, pin, source, data, reader, writer, at):
     p.git(root, "push", "--atomic", "--force-with-lease=" + p.AUTH_REF + ":",
           data, commit + ":" + p.AUTH_REF, token=writer)
     p.check(p.head(root, data, p.AUTH_BRANCH, writer) == commit)
+    if mode == "recover":
+        # No recovery call is reachable before exact create-only CAS confirmation.
+        p.check(p.head(root, source, "main", reader) == pin)
+        ready = p.helper(root, "recover", ciphertext)
+        encrypted = p.encrypted(ready["state"])
+        cache = p.encrypted(ready["cache"])
+        p.check(p.helper(root, "plan", encrypted) == {"decision": "reuse", "cache": cache})
+        p.write_auth(root, data, writer, commit, encrypted)
 
 
 def main():
@@ -76,24 +84,31 @@ def main():
     require_dispatch(e)
     reader, writer = e["SOURCE_READ"], e["DATA_WRITE"]
     p.check(reader and writer and reader != writer)
-    validate_attempt(e["LATEST_VERIFIED_ATTEMPT_KST"])
+    mode = e["KIS_INITIALIZE_MODE"]
+    p.check(mode in ("baseline", "recover"))
+    at = validate_attempt(e["LATEST_VERIFIED_ATTEMPT_KST"])
     source = p.endpoint(p.PROJECT, reader)
     data = p.endpoint(p.PROJECT + "-data", writer)
     with tempfile.TemporaryDirectory() as tmp:
-        seed(Path(tmp), e["APPROVED_SHA"], source, data, reader, writer, e["LATEST_VERIFIED_ATTEMPT_KST"])
+        seed(Path(tmp), e["APPROVED_SHA"], source, data, reader, writer, at, mode)
+    return mode
 
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:] == ["--seal"]:
-            from kis_state import make_baseline
+        if sys.argv[1:] in (["--seal"], ["--reserve-recovery"]):
+            from kis_state import make_baseline, make_recovery_reservation
             at = validate_attempt(sys.stdin.read(32))
             key, secret = (os.environ[name] for name in ("KIS_APP_KEY", "KIS_APP_SECRET"))
             p.check(key and secret)
-            sys.stdout.write(make_baseline(at, key, secret))
+            encoder = make_baseline if sys.argv[1] == "--seal" else make_recovery_reservation
+            sys.stdout.write(encoder(at, key, secret))
         else:
             p.check(len(sys.argv) == 1)
-            main()
-            print("Private authentication baseline created. No KIS token requested.")
+            mode = main()
+            if mode == "baseline":
+                print("Private authentication baseline created. No KIS token requested.")
+            else:
+                print("Private authentication state saved after one KIS recovery request.")
     except Exception:
-        sys.exit("Private KIS baseline not created. No KIS token requested.")
+        sys.exit("Private KIS state not confirmed. Do not retry a recovery request.")
