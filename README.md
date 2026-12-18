@@ -1,9 +1,9 @@
 # Snapshot publisher
 
-This repository validates and publishes versioned JSON snapshot trees. The default state is disabled. The synthetic smoke workflow uses no credentials. Test locally with Python 3.12 and Git.
+This repository validates and publishes versioned JSON snapshot trees. The default state is disabled. The synthetic smoke workflow uses no credentials. Test locally with Python 3.12, Git and cryptography (the same dependency already locked by the private collector).
 
 ```sh
-python -B -m unittest discover -s scripts -p test_publish.py
+python -B -m unittest discover -s scripts
 python -I -B scripts/synthetic_runner.py --target all
 ```
 
@@ -24,3 +24,43 @@ Private application code is checked out only on the ephemeral runner. The subpro
 An owner dispatch of `board.yml` on `main` with `{"target":"refresh"}` runs the existing board (quotes **and** valuation history), KR and US collectors, sequentially inside one isolated job. No input keeps the existing board-only behavior; schedules, activation flags and the dedicated heatmap workflow are unchanged. Full refresh uses one reviewed checkout, one dependency install and the private manual collector's per-checkout encrypted vendor-token cache; nothing is uploaded as a cache or artifact.
 
 Each data unit is validated separately against the latest private destination, then published with a branch lease. Board and its valuation history still commit together. A blocked unit retains its previous valid snapshot; siblings can still advance. An unchanged closed-market heatmap does not count as a new observation. The public log contains the fixed target and status only (`published`, `unchanged`, `blocked`), never raw collector output; an incomplete run exits unsuccessfully. Consumers should read the private destination receipts rather than treating a successful workflow or its finish time as a new quote.
+
+
+## Durable authentication readiness gate
+
+Before enabling any KIS publication, the approved private source must have the
+cache-only KIS client (`EXTERNAL_TOKEN_ONLY = True`). Stop/disable every legacy
+issuer and drain old jobs/checkouts with the app key, including any old
+private Actions or Codespaces. A reviewed flag alone cannot disable older
+copies already running. Leave publication disabled if this inventory is not
+complete. Use only one coordinator for this key.
+
+The coordinator uses `kis-auth-state/state.fernet` in the existing **private**
+destination, separately from all board, heatmap and browser paths, with no
+published artifacts or Actions caches. The state is authenticated/encrypted
+under a domain-separated key derived from the existing server-side KIS
+secret. A repository reader could fetch ciphertext if it explicitly requests
+the auth branch; the Web does not request it and has no decryption key. No
+new browser permission, KIS app key or user-entered token is needed.
+
+On migration, preserve a trustworthy compatible encrypted token if available,
+or enroll a baseline once (no provider call), after verifying the last actual
+issuance and disabling all legacy issuers. The one-time helper
+`kis_state.make_baseline(last_verified_attempt, key, secret)` creates an
+encrypted baseline; use the existing trusted secret runtime and a
+**create-only** Git branch with just `state.fernet`. Do not copy the key or
+cleartext into Git, logs, artifacts, or chat. Never replace an existing
+reservation or reseed a branch to make a blocked run pass. For this rollout
+the lower bound is 2026-12-19 11:49 KST, or later if provider expiry or a
+more recent issuance requires it. Protect the auth branch against force
+push/delete to prevent replaying earlier state; normal coordinator updates
+are fast-forward.
+
+An independently valid cached token is reused. A new issuance is eligible
+only after both verified expiry and 24 hours since the last request, with
+a two-minute margin. Exactly one process can save and confirm an atomic CAS
+reservation before the provider POST. No timeout, failure, missing cache,
+uncertain POST or failed save opens an alternate issuance path. An unfinished
+reservation remains blocked for verified maintenance; no timed retry against
+an ambiguous provider event. If prerequisites are absent, keep the last valid
+data. Synthetic tests alone do not establish production safety.
