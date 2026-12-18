@@ -43,17 +43,28 @@ secret. A repository reader could fetch ciphertext if it explicitly requests
 the auth branch; the Web does not request it and has no decryption key. No
 new browser permission, KIS app key or user-entered token is needed.
 
-On migration, preserve a trustworthy compatible encrypted token if available,
-or enroll a baseline once (no provider call), after verifying the last actual
-issuance and disabling all legacy issuers. The one-time helpers
-`kis_state.make_import(last_verified_attempt, ciphertext, key, secret)` and
-`kis_state.make_baseline(last_verified_attempt, key, secret)` create an
-encrypted cache state or baseline respectively; use the existing trusted secret runtime and a
-**create-only** Git branch with just `state.fernet`. Do not copy the key or
-cleartext into Git, logs, artifacts, or chat. Never replace an existing
-reservation or reseed a branch to make a blocked run pass. For this rollout
-the lower bound is 2026-12-19 11:49 KST, or later if provider expiry or a
-more recent issuance requires it. Where available, protect the auth branch against force push/delete to prevent
+On migration, confirm the latest actual issuance or ambiguous attempt and
+drain every legacy issuer. In the existing protected environment, approve
+the current cache-only private source's exact main SHA. Leave schedules off
+and set `PUBLICATION_MODE=kis-bootstrap` only for initialization. Manually
+dispatch **Initialize KIS state** from main as the repository owner. Supply
+only the latest verified attempt in KST using
+`YYYY-MM-DDTHH:MM:SS+09:00`; workflow inputs are not a place for secrets.
+When using this migration's 2026-12-18 incident floor, use 11:48:00 KST or
+later, whichever safely bounds all actual attempts. If verification is
+ambiguous, leave the runner off.
+
+The workflow reuses the existing secret environment and creates only the
+encrypted `kis-auth-state` branch if absent. It never requests a provider
+token, publishes market data, overwrites an existing state, or enables live
+mode. Clear the variable after verified completion. A separate live
+authorization is required. Earliest new issuance in this rollout is
+2026-12-19 11:50 KST, or later if a more recent attempt or provider expiry
+requires it. A verified existing cache can still be prepared offline using
+`kis_state.make_import(last_verified_attempt, ciphertext, key, secret)`;
+never replace an existing auth branch or reseed a blocked reservation.
+
+Where available, protect the auth branch against force push/delete to prevent
 replaying earlier state. Normal coordinator updates are fast-forward with a
 lease; keep the dedicated writer limited to this destination and never
 restore older auth history manually.

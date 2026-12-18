@@ -17,7 +17,7 @@ from cryptography.fernet import Fernet
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
 BLOCK = timedelta(minutes=2)
-BEFORE = datetime(2026, 12, 19, 2, 49, tzinfo=UTC)
+BEFORE = datetime(2026, 12, 19, 2, 50, tzinfo=UTC)
 SESSION = timedelta(hours=24)
 MIN_REUSE = timedelta(minutes=30)
 MAX_BLOB = 32000
@@ -135,7 +135,7 @@ def operate(action, blob, key, secret):
 
 
 def make_baseline(last_verified_attempt, key, secret):
-    """One-time initial enrollment, never called by a publication workflow."""
+    """One-time initial enrollment, never called by a data collection workflow."""
     at = timestamp(last_verified_attempt)
     require(at >= BEFORE - SESSION - BLOCK and at <= now())
     return seal({"version": 1, "app_key_hash": key_id(key), "status": "baseline",
