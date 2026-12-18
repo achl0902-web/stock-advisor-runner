@@ -1,4 +1,5 @@
 """Publish validated JSON trees without exporting source history or logging private output."""
+import ast
 import base64
 from datetime import datetime, timezone
 import json
@@ -31,14 +32,14 @@ def clean_env():
             "GIT_COMMITTER_EMAIL": "publisher@users.noreply.github.com"}
 
 
-def git(root, *args, token=None):
+def git(root, *args, token=None, input=None):
     env = clean_env()
     if token:
         auth = base64.b64encode(("x-access-token:" + token).encode()).decode()
         env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
                    GIT_CONFIG_VALUE_0="Authorization: Basic " + auth)
     return subprocess.check_output(["git", "-c", "http.followRedirects=false", *args],
-                                   cwd=root, env=env, stderr=subprocess.DEVNULL).decode().strip()
+                                   cwd=root, env=env, input=input, stderr=subprocess.DEVNULL).decode().strip()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -153,6 +154,81 @@ def prepare(root):
                        stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=180)
 
 
+AUTH_BRANCH = "kis-auth-state"
+AUTH_REF = "refs/heads/" + AUTH_BRANCH
+AUTH_FILE = "state.fernet"
+TOKEN_BLOB = re.compile(r"[A-Za-z0-9_-]+={0,2}")
+
+
+def encrypted(blob):
+    check(isinstance(blob, str) and 1 < len(blob) <= 32000 and TOKEN_BLOB.fullmatch(blob))
+    return blob
+
+
+def helper(root, action, blob):
+    work = runtime(root)
+    env = dict(clean_env(), HOME=str(work / "home"))
+    for key in ("KIS_APP_KEY", "KIS_APP_SECRET"):
+        env[key] = os.environ[key]
+    tool = Path(__file__).resolve().with_name("kis_state.py")
+    result = subprocess.run([str(work / "venv/bin/python"), "-I", "-B", str(tool), action],
+                            cwd=root, env=env, input=encrypted(blob).encode("ascii"), check=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25)
+    return json.loads(result.stdout)
+
+
+def read_auth(stage, data, writer):
+    git(stage, "fetch", "--no-tags", data, "+" + AUTH_REF + ":" + AUTH_REF, token=writer)
+    current = git(stage, "rev-parse", AUTH_REF)
+    check(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + AUTH_FILE.replace(".", r"\."), git(stage, "ls-tree", current)))
+    return current, encrypted(git(stage, "show", current + ":" + AUTH_FILE))
+
+
+def write_auth(stage, data, writer, old, ciphertext):
+    blob = git(stage, "hash-object", "-w", "--stdin", input=encrypted(ciphertext).encode("ascii"))
+    check(SHA.fullmatch(blob))
+    tree = git(stage, "mktree", input=f"100644 blob {blob}\t{AUTH_FILE}\n".encode("ascii"))
+    candidate = git(stage, "commit-tree", tree, "-p", old, "-m", "Advance private authentication state")
+    git(stage, "push", "--atomic", "--force-with-lease=" + AUTH_REF + ":" + old,
+        data, candidate + ":" + AUTH_REF, token=writer)
+    check(head(stage, data, AUTH_BRANCH, writer) == candidate)
+    return candidate
+
+
+def requires_external_auth(root):
+    file = root / "advisor/collect/kis.py"
+    check(file.is_file() and file.resolve() == file)
+    # A reviewable contract on the approved source: the old issuer may not run.
+    module = ast.parse(file.read_text(encoding="utf-8"))
+    check(sum(isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+              and n.targets[0].id == "EXTERNAL_TOKEN_ONLY" and isinstance(n.value, ast.Constant)
+              and n.value.value is True for n in module.body) == 1)
+
+
+def ensure_auth(root, stage, data, writer, verify_source=lambda: None):
+    verify_source()
+    requires_external_auth(root)
+    old, blob = read_auth(stage, data, writer)  # Never mint from an absent or malformed branch.
+    plan = helper(root, "plan", blob)
+    if plan["decision"] == "reuse":
+        cache = encrypted(plan["cache"])
+    else:
+        check(plan["decision"] == "reserve")
+        reserved = encrypted(helper(root, "reserve", blob)["state"])
+        reservation = write_auth(stage, data, writer, old, reserved)
+        # Only the process that confirmed this exact CAS may attempt one provider POST.
+        verify_source()
+        ready = helper(root, "issue", reserved)
+        cache = encrypted(ready["cache"])
+        state = encrypted(ready["state"])
+        verified = helper(root, "plan", state)
+        check(verified == {"decision": "reuse", "cache": cache})
+        write_auth(stage, data, writer, reservation, state)
+    path = root / ".git" / "advisor-manual"
+    path.mkdir(mode=0o700, exist_ok=True)
+    (path / ".kis_token.enc").write_text(cache, encoding="ascii")
+
+
 def collect(root, target, pin):
     work = runtime(root)
     env = dict(clean_env(), ADVISOR_STAGE_SHA=pin, HOME=str(work / "home"), TZ="Asia/Seoul")
@@ -216,6 +292,9 @@ def execute(root, target, pin, source, data, reader, writer):
     stage = root / ".git/publication.git"
     git(root, "init", "--bare", str(stage))
     prepare(root)
+    if target != "universe":
+        ensure_auth(root, stage, data, writer,
+                    verify_source=lambda: check(head(root, source, "main", reader) == pin))
     if target != "refresh":
         return publish_one(root, stage, target, pin, source, data, reader, writer)
     statuses = []
