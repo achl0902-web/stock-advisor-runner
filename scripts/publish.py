@@ -1,22 +1,34 @@
-"""Publish validated JSON trees without exporting source history or logging private output."""
-import ast
+"""Collect with the private stock-advisor code and publish JSON trees to stock-advisor-data.
+
+Only this process holds the GitHub tokens. The private collector runs as a child with the
+KIS key pair alone and writes into a local bare repository; this process validates the
+result and pushes a history-less commit to the private data repository with a lease.
+The public log shows the target and a status word, never collector output.
+"""
 import base64
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import urllib.request
 
-BOARD, HEAT = "board-data", "market-heatmap"
+OWNER = "achl0902-web"
+SOURCE = OWNER + "/stock-advisor"
+DATA = SOURCE + "-data"
+BOARD, HEAT, AUTH = "board-data", "market-heatmap", "kis-auth-state"
 SNAP, WORTH = "market--snapshot.json", "networth--history.json"
 MAPS = {"kr": "heatmap-kr.json", "us": "heatmap-us.json", "universe": "universe.json"}
-OWNER = "achl0902-web"
-PROJECT = OWNER + "/stock-advisor"
+TARGETS = {"refresh": ("board", "kr", "us"), "board": ("board",), "kr": ("kr",), "us": ("us",),
+           "universe": ("universe",)}
+TIMEOUT = {"board": 540, "kr": 180, "us": 840, "universe": 540}
 SHA = re.compile("[a-f0-9]{40}")
+BLOB = re.compile(r"[A-Za-z0-9_-]+={0,2}")
+HERE = Path(__file__).resolve().parent
 
 
 def check(condition):
@@ -24,311 +36,216 @@ def check(condition):
         raise ValueError("publication guard failed")
 
 
-def clean_env():
+def clean_env(**extra):
     return {"PATH": os.environ["PATH"], "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
             "GIT_AUTHOR_NAME": "publisher", "GIT_COMMITTER_NAME": "publisher",
             "GIT_AUTHOR_EMAIL": "publisher@users.noreply.github.com",
-            "GIT_COMMITTER_EMAIL": "publisher@users.noreply.github.com"}
+            "GIT_COMMITTER_EMAIL": "publisher@users.noreply.github.com", **extra}
 
 
-def git(root, *args, token=None, input=None):
+def git(cwd, *args, token=None, input=None):
     env = clean_env()
     if token:
         auth = base64.b64encode(("x-access-token:" + token).encode()).decode()
         env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
                    GIT_CONFIG_VALUE_0="Authorization: Basic " + auth)
-    return subprocess.check_output(["git", "-c", "http.followRedirects=false", *args],
-                                   cwd=root, env=env, input=input, stderr=subprocess.DEVNULL).decode().strip()
+    return subprocess.check_output(["git", "-c", "http.followRedirects=false", *args], cwd=cwd, env=env,
+                                   input=input, stderr=subprocess.DEVNULL).decode().strip()
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def endpoint(name, token):
-    check(name in (PROJECT, PROJECT + "-data") and token)
+def private_url(name, token):
+    """Refuse to read from or write to a repository that is not private."""
     req = urllib.request.Request("https://api.github.com/repos/" + name,
                                  headers={"Authorization": "Bearer " + token})
-    with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as res:
+    with urllib.request.urlopen(req, timeout=15) as res:
         info = json.load(res)
-    check(info["full_name"] == name and info["private"] is True and not info["archived"]
-          and not info["fork"] and info["visibility"] == "private")
+    check(info["full_name"] == name and info["private"] is True and not info["archived"])
     return "https://github.com/" + name + ".git"
 
 
-def head(root, url, branch, token):
-    ref = "refs/heads/" + branch
-    line = git(root, "ls-remote", "--refs", url, ref, token=token)
-    if not line:
-        return ""
-    sha, name = line.split()
-    check(name == ref and SHA.fullmatch(sha))
-    return sha
+class Publisher:
+    def __init__(self, root, reader, writer):
+        self.root = root
+        self.source = private_url(SOURCE, reader)
+        self.data = private_url(DATA, writer)
+        self.reader, self.writer = reader, writer
+        self.stage = root / ".git" / "publication.git"  # tools.publication pushes here
+        self.work = root / ".git" / "collection-runtime"
+
+    # --- remote data repository -------------------------------------------------------
+    def remote_head(self, branch):
+        line = git(self.root, "ls-remote", "--refs", self.data, "refs/heads/" + branch, token=self.writer)
+        return line.split()[0] if line else ""
+
+    def fetch(self, branch):
+        ref = "refs/heads/" + branch
+        git(self.stage, "fetch", "--no-tags", self.data, "+" + ref + ":" + ref, token=self.writer)
+        return git(self.stage, "rev-parse", ref)
+
+    def push(self, branch, old, tree, parent=None, message=None):
+        args = ["-p", parent] if parent else []  # data branches carry no history; auth keeps a chain
+        commit = git(self.stage, "commit-tree", tree, *args, "-m", message or "Validated " + branch)
+        ref = "refs/heads/" + branch
+        git(self.stage, "push", "--force-with-lease=" + ref + ":" + old, self.data, commit + ":" + ref,
+            token=self.writer)
+        check(self.remote_head(branch) == commit)
+        return commit
+
+    # --- private source checkout ------------------------------------------------------
+    def checkout(self):
+        git(self.root, "init", "-q", "-b", "main")
+        # Full history: the valuation history replays config/accounts.json changes.
+        git(self.root, "fetch", "--no-tags", self.source, "refs/heads/main", token=self.reader)
+        self.pin = git(self.root, "rev-parse", "FETCH_HEAD")
+        check(SHA.fullmatch(self.pin))
+        git(self.root, "checkout", "-q", "--detach", self.pin)
+        git(self.root, "init", "-q", "--bare", str(self.stage))
+        (self.work / "home").mkdir(mode=0o700, parents=True)
+        venv = self.work / "venv"
+        for args in ([sys.executable, "-m", "venv", str(venv)],
+                     [str(venv / "bin/python"), "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                      "--no-cache-dir", "--only-binary=:all:", "--require-hashes", "-r", ".github/board.lock"]):
+            subprocess.run(args, cwd=self.root, env=clean_env(HOME=str(self.work / "home")), check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+
+    def child_env(self, **extra):
+        env = clean_env(HOME=str(self.work / "home"), TZ="Asia/Seoul", **extra)
+        for key in ("KIS_APP_KEY", "KIS_APP_SECRET"):
+            env[key] = os.environ[key]
+        return env
+
+    # --- KIS token: one shared, encrypted state on the auth branch ---------------------
+    def kis(self, action, blob):
+        check(isinstance(blob, str) and 1 < len(blob) <= 32000 and BLOB.fullmatch(blob))
+        out = subprocess.run([str(self.work / "venv/bin/python"), "-I", "-B", str(HERE / "kis_state.py"), action],
+                             cwd=self.root, env=self.child_env(), input=blob.encode("ascii"), check=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25)
+        return json.loads(out.stdout)
+
+    def write_auth(self, old, state):
+        blob = git(self.stage, "hash-object", "-w", "--stdin", input=state.encode("ascii"))
+        tree = git(self.stage, "mktree", input=f"100644 blob {blob}\tstate.fernet\n".encode("ascii"))
+        return self.push(AUTH, old, tree, parent=old, message="Advance private authentication state")
+
+    def ensure_token(self):
+        old = self.fetch(AUTH)
+        plan = self.kis("plan", git(self.stage, "show", old + ":state.fernet"))
+        if plan["decision"] == "reserve":
+            # Only the run whose reservation wins the lease may make the single provider request.
+            reserved = self.kis("reserve", git(self.stage, "show", old + ":state.fernet"))["state"]
+            old = self.write_auth(old, reserved)
+            ready = self.kis("issue", reserved)
+            self.write_auth(old, ready["state"])
+            plan = {"decision": "reuse", "cache": ready["cache"]}
+        if plan["decision"] != "reuse":
+            return False  # daily issuance window not open yet: collectors fall back or report
+        cache = self.root / ".git" / "advisor-manual"  # tools.manual reads its token cache here
+        cache.mkdir(mode=0o700, exist_ok=True)
+        (cache / ".kis_token.enc").write_text(plan["cache"], encoding="ascii")
+        return True
+
+    # --- collection ---------------------------------------------------------------------
+    def collect(self, target):
+        env = self.child_env(ADVISOR_STAGE_SHA=self.pin)
+        for key in ("GITHUB_REPOSITORY", "GITHUB_REF", "GITHUB_EVENT_NAME", "GITHUB_ACTIONS"):
+            env[key] = os.environ[key]
+        with subprocess.Popen([str(self.work / "venv/bin/python"), "-B", "-m", "tools.manual", target, "--publish"],
+                              cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, start_new_session=True) as child:
+            try:
+                _, err = child.communicate(timeout=TIMEOUT[target])
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+                return "timeout"
+        if child.returncode == 0:
+            return None
+        # tools.manual prints a fixed Korean reason after "보류:" with no provider output in it.
+        last = err.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+        return last[0] if last[0].startswith("보류: ") else "collector failed"
+
+    def publish(self, target):
+        branch = BOARD if target == "board" else HEAT
+        old = self.fetch(branch)
+        before = read_tree(self.stage, old, branch)
+        problem = self.collect(target)
+        if problem:
+            return "blocked (" + problem + ")"
+        new = git(self.stage, "rev-parse", "refs/heads/" + branch)
+        if new == old:
+            return "unchanged"  # e.g. closed market whose close is already published
+        validate(self.stage, before, old, new, target)
+        self.push(branch, old, git(self.stage, "rev-parse", new + "^{tree}"))
+        return "published"
 
 
-def inspect_tree(root, rev, branch):
-    entries = git(root, "ls-tree", "-z", rev).rstrip("\0").split("\0")
+def read_tree(repo, rev, branch):
     docs = {}
-    for row in entries:
+    for row in git(repo, "ls-tree", "-z", rev).rstrip("\0").split("\0"):
         meta, path = row.split("\t", 1)
         check(meta.startswith("100644 blob "))
         if branch == BOARD:
             check(path in (SNAP, WORTH) or re.fullmatch(r"(bars|barsrecent|hourly|heatbars)--[^/]+\.json", path))
         else:
-            check(branch == HEAT and path in MAPS.values())
-        doc = json.loads(git(root, "show", rev + ":" + path))
-        check(isinstance(doc, dict))
+            check(path in MAPS.values())
         if path in (SNAP, WORTH, *MAPS.values()):
-            docs[path] = doc
+            docs[path] = json.loads(git(repo, "show", rev + ":" + path))
     check(set(docs) == ({SNAP, WORTH} if branch == BOARD else set(MAPS.values())))
     return docs
 
 
-def timestamp(value):
+def when(value):
     ts = datetime.fromisoformat(value)
     check(ts.tzinfo is not None and ts <= datetime.now(timezone.utc))
     return ts
 
 
-def validate(root, old, new, target):
-    branch = BOARD if target == "board" else HEAT
-    before = inspect_tree(root, old, branch)
-    after = inspect_tree(root, new, branch)
+def validate(repo, before, old, new, target):
+    after = read_tree(repo, new, BOARD if target == "board" else HEAT)
     if target == "board":
-        snap = after[SNAP]
-        check(timestamp(snap["asof"]) > timestamp(before[SNAP]["asof"]))
+        snap, worth = after[SNAP], after[WORTH]
+        check(when(snap["asof"]) > when(before[SNAP]["asof"]))
         check(snap["quality"] == "ok" and not snap["errors"] and not snap["stale_quotes"])
-        check(snap["history_source_asof"] == snap["asof"])
-        check(timestamp(snap["history_asof"]) >= timestamp(snap["asof"]))
-        # The valuation document stores minutes, the board receipt stores seconds.
-        worth_at = timestamp(after[WORTH]["asof"])
-        check(timestamp(snap["asof"]).replace(second=0, microsecond=0) <= worth_at
-              <= timestamp(snap["history_asof"]))
-        check(not after[WORTH]["missing"] and after[WORTH]["t"] and after[WORTH]["v"])
+        check(snap["history_source_asof"] == snap["asof"] and when(snap["history_asof"]) >= when(snap["asof"]))
+        # The valuation stores minutes, the snapshot seconds.
+        check(when(snap["asof"]).replace(second=0, microsecond=0) <= when(worth["asof"]) <= when(snap["history_asof"]))
+        check(not worth["missing"] and worth["t"] and worth["v"])
     else:
         path = MAPS[target]
-        check(git(root, "diff", "--name-only", old, new) == path)
+        check(git(repo, "diff", "--name-only", old, new) == path)  # never touch the other market
         field = "built_at" if target == "universe" else "collected_at"
-        check(timestamp(after[path][field]) > timestamp(before[path][field]))
+        check(when(after[path][field]) > when(before[path][field]))
         if target != "universe":
             check(after[path]["trade_date"] >= before[path]["trade_date"])
 
 
-def send(root, url, token, changes):
-    leases, specs, expected = [], [], {}
-    for branch, (previous, rev) in changes.items():
-        check(branch in (BOARD, HEAT))
-        inspect_tree(root, rev, branch)
-        tree = git(root, "rev-parse", rev + "^{tree}")
-        # A fresh root intentionally carries no previous or private source commits.
-        oid = git(root, "commit-tree", tree, "-m", "Validated " + branch)
-        ref = "refs/heads/" + branch
-        leases.append("--force-with-lease=" + ref + ":" + previous)
-        specs.append(oid + ":" + ref)
-        expected[branch] = oid
-    check(specs)
-    git(root, "push", "--atomic", *leases, url, *specs, token=token)
-    for branch, oid in expected.items():
-        check(head(root, url, branch, token) == oid)
-
-
-BUNDLE = ("board", "kr", "us")
-
-
-def runtime(root):
-    # Inside the private checkout's .git: not tracked, uploaded or reused across jobs.
-    return root / ".git" / "collection-runtime"
-
-
-def prepare(root):
-    work = runtime(root)
-    (work / "home").mkdir(mode=0o700, parents=True)
-    venv = work / "venv"
-    env = dict(clean_env(), HOME=str(work / "home"), TZ="Asia/Seoul")
-    for args in ([sys.executable, "-m", "venv", str(venv)],
-                 [str(venv / "bin/python"), "-m", "pip", "install", "--disable-pip-version-check",
-                  "--no-cache-dir", "--only-binary=:all:", "--require-hashes", "-r", ".github/board.lock"]):
-        subprocess.run(args, cwd=root, env=env, check=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=180)
-
-
-AUTH_BRANCH = "kis-auth-state"
-AUTH_REF = "refs/heads/" + AUTH_BRANCH
-AUTH_FILE = "state.fernet"
-TOKEN_BLOB = re.compile(r"[A-Za-z0-9_-]+={0,2}")
-
-
-def encrypted(blob):
-    check(isinstance(blob, str) and 1 < len(blob) <= 32000 and TOKEN_BLOB.fullmatch(blob))
-    return blob
-
-
-def helper(root, action, blob):
-    work = runtime(root)
-    env = dict(clean_env(), HOME=str(work / "home"))
-    for key in ("KIS_APP_KEY", "KIS_APP_SECRET"):
-        env[key] = os.environ[key]
-    tool = Path(__file__).resolve().with_name("kis_state.py")
-    result = subprocess.run([str(work / "venv/bin/python"), "-I", "-B", str(tool), action],
-                            cwd=root, env=env, input=encrypted(blob).encode("ascii"), check=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25)
-    return json.loads(result.stdout)
-
-
-def read_auth(stage, data, writer):
-    git(stage, "fetch", "--no-tags", data, "+" + AUTH_REF + ":" + AUTH_REF, token=writer)
-    current = git(stage, "rev-parse", AUTH_REF)
-    check(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + AUTH_FILE.replace(".", r"\."), git(stage, "ls-tree", current)))
-    return current, encrypted(git(stage, "show", current + ":" + AUTH_FILE))
-
-
-def write_auth(stage, data, writer, old, ciphertext):
-    blob = git(stage, "hash-object", "-w", "--stdin", input=encrypted(ciphertext).encode("ascii"))
-    check(SHA.fullmatch(blob))
-    tree = git(stage, "mktree", input=f"100644 blob {blob}\t{AUTH_FILE}\n".encode("ascii"))
-    candidate = git(stage, "commit-tree", tree, "-p", old, "-m", "Advance private authentication state")
-    git(stage, "push", "--atomic", "--force-with-lease=" + AUTH_REF + ":" + old,
-        data, candidate + ":" + AUTH_REF, token=writer)
-    check(head(stage, data, AUTH_BRANCH, writer) == candidate)
-    return candidate
-
-
-def requires_external_auth(root):
-    file = root / "advisor/collect/kis.py"
-    check(file.is_file() and file.resolve() == file)
-    # A reviewable contract on the approved source: the old issuer may not run.
-    module = ast.parse(file.read_text(encoding="utf-8"))
-    check(sum(isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
-              and n.targets[0].id == "EXTERNAL_TOKEN_ONLY" and isinstance(n.value, ast.Constant)
-              and n.value.value is True for n in module.body) == 1)
-
-
-def ensure_auth(root, stage, data, writer, verify_source=lambda: None):
-    verify_source()
-    requires_external_auth(root)
-    old, blob = read_auth(stage, data, writer)  # Never mint from an absent or malformed branch.
-    plan = helper(root, "plan", blob)
-    if plan["decision"] == "reuse":
-        cache = encrypted(plan["cache"])
-    else:
-        check(plan["decision"] == "reserve")
-        reserved = encrypted(helper(root, "reserve", blob)["state"])
-        reservation = write_auth(stage, data, writer, old, reserved)
-        # Only the process that confirmed this exact CAS may attempt one provider POST.
-        verify_source()
-        ready = helper(root, "issue", reserved)
-        cache = encrypted(ready["cache"])
-        state = encrypted(ready["state"])
-        verified = helper(root, "plan", state)
-        check(verified == {"decision": "reuse", "cache": cache})
-        write_auth(stage, data, writer, reservation, state)
-    path = root / ".git" / "advisor-manual"
-    path.mkdir(mode=0o700, exist_ok=True)
-    (path / ".kis_token.enc").write_text(cache, encoding="ascii")
-
-
-def collect(root, target, pin):
-    work = runtime(root)
-    env = dict(clean_env(), ADVISOR_STAGE_SHA=pin, HOME=str(work / "home"), TZ="Asia/Seoul")
-    for key in ("KIS_APP_KEY", "KIS_APP_SECRET", "GITHUB_REPOSITORY", "GITHUB_REF",
-                "GITHUB_EVENT_NAME", "GITHUB_ACTIONS"):
-        env[key] = os.environ[key]
-    # All three children use the pinned manual runner's private, encrypted token cache.
-    # Bound an individual source stall. Kill descendants before moving to the next stage.
-    import signal
-    with subprocess.Popen([str(work / "venv/bin/python"), "-B", "-m", "tools.manual", target, "--publish"],
-                          cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, start_new_session=True) as child:
-        try:
-            check(child.wait(timeout={"board": 540, "kr": 180, "us": 840, "universe": 540}[target]) == 0)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait()
-            raise
-
-
-def publish_one(root, stage, target, pin, source, data, reader, writer):
-    branch = BOARD if target == "board" else HEAT
-    ref = "refs/heads/" + branch
-    # Re-seed from the latest destination, even after a sibling mutated only local staging.
-    # Export uses orphan roots, so a fast-forward fetch would reject a valid published sibling.
-    git(stage, "fetch", "--no-tags", data, "+" + ref + ":" + ref, token=writer)
-    old = git(stage, "rev-parse", ref)
-    inspect_tree(stage, old, branch)
-    collect(root, target, pin)
-    new = git(stage, "rev-parse", ref)
-    check(head(root, source, "main", reader) == pin)
-    if new == old:
-        check(target in ("kr", "us") and head(root, data, branch, writer) == old)
-        return "unchanged"
-    validate(stage, old, new, target)
-    send(stage, data, writer, {branch: (old, new)})
-    return "published"
-
-
-def execute(root, target, pin, source, data, reader, writer):
-    check(target in ("bootstrap", "board", "refresh", *MAPS) and SHA.fullmatch(pin))
-    git(root, "init", "-q", "-b", "main")
-    git(root, "remote", "add", "origin", source)
-    check(head(root, source, "main", reader) == pin)
-    if target == "bootstrap":
-        changes = {}
-        for branch in (BOARD, HEAT):
-            check(not head(root, data, branch, writer))
-            git(root, "fetch", "--no-tags", "origin", "refs/heads/" + branch, token=reader)
-            changes[branch] = ("", git(root, "rev-parse", "FETCH_HEAD"))
-        for branch, (_, rev) in changes.items():
-            check(head(root, source, branch, reader) == rev)
-        send(root, data, writer, changes)
-        return
-    git(root, "fetch", "--no-tags", "origin", "refs/heads/main", token=reader)
-    check(git(root, "rev-parse", "FETCH_HEAD") == pin)
-    git(root, "checkout", "--detach", pin)
-    stage = root / ".git/publication.git"
-    git(root, "init", "--bare", str(stage))
-    prepare(root)
-    if target != "universe":
-        ensure_auth(root, stage, data, writer,
-                    verify_source=lambda: check(head(root, source, "main", reader) == pin))
-    if target != "refresh":
-        return publish_one(root, stage, target, pin, source, data, reader, writer)
-    statuses = []
-    for child_target in BUNDLE:
-        # A changed source pin invalidates the entire run, not just a single dataset.
-        check(head(root, source, "main", reader) == pin)
-        try:
-            status = publish_one(root, stage, child_target, pin, source, data, reader, writer)
-        except Exception:
-            status = "blocked"  # Never emit exception strings, provider output or private paths.
-        print(child_target + ": " + status, flush=True)
-        statuses.append(status)
-    check("blocked" not in statuses)
-
-
 def main(target):
+    check(target in TARGETS)
     os.umask(0o077)
-    e = os.environ
-    check(e["GITHUB_REPOSITORY"] == PROJECT + "-runner" and e["GITHUB_REF"] == "refs/heads/main")
-    check(e["GITHUB_EVENT_NAME"] in ("workflow_dispatch", "schedule"))
-    check(e["GITHUB_ACTOR"] == OWNER and e["GITHUB_TRIGGERING_ACTOR"] == OWNER)
-    check(e["GITHUB_RUN_ATTEMPT"] == "1" and e.get("RUNNER_DEBUG", "0") == "0")
-    check(target != "refresh" or e["GITHUB_EVENT_NAME"] == "workflow_dispatch")
-    reader, writer = e["SOURCE_READ"], e["DATA_WRITE"]
+    reader, writer = os.environ["SOURCE_READ"], os.environ["DATA_WRITE"]
     check(reader and writer and reader != writer)
-    source = endpoint(PROJECT, reader)
-    data = endpoint(PROJECT + "-data", writer)
     with tempfile.TemporaryDirectory() as tmp:
-        execute(Path(tmp), target, e["APPROVED_SHA"], source, data, reader, writer)
+        pub = Publisher(Path(tmp), reader, writer)
+        pub.checkout()
+        if target != "universe":
+            try:
+                print("kis: " + ("ready" if pub.ensure_token() else "waiting"), flush=True)
+            except Exception:
+                print("kis: blocked", flush=True)  # an unconfirmed issuance stays reserved, never retried
+        results = []
+        for unit in TARGETS[target]:
+            try:
+                status = pub.publish(unit)
+            except Exception:
+                status = "blocked"  # never print exception text: it may hold paths or responses
+            print(unit + ": " + status, flush=True)
+            results.append(status)
+    check(not any(s.startswith("blocked") for s in results))
 
 
 if __name__ == "__main__":
     try:
         main(sys.argv[1])
     except Exception:
-        sys.exit("Publication failed. Check release, credentials, dependencies and data quality privately.")
-    print("Publication checks completed.")
+        sys.exit("Publication incomplete. Earlier valid data is kept.")

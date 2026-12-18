@@ -1,7 +1,9 @@
-"""Private-state codec and one-shot issuer. Only called by the guarded publisher.
+"""Encrypted KIS token state and the single-request issuer, called only by publish.py.
 
-The helper has KIS credentials but no GitHub writer token. Its stdout is an internal
-pipe, containing ciphertext and strictly validated metadata, never bearer tokens.
+KIS allows one token per day. The state on the kis-auth-state branch records the last
+request; a new token is requested only after the current one expires and 24 hours have
+passed since the last request, by the one run whose reservation won the branch lease.
+This helper has the KIS key pair but no GitHub token; its stdout holds only ciphertext.
 """
 import base64
 from datetime import datetime, timedelta, timezone
@@ -17,10 +19,9 @@ from cryptography.fernet import Fernet
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
 BLOCK = timedelta(minutes=2)
-BEFORE = datetime(2026, 12, 19, 2, 50, tzinfo=UTC)
-RECOVERY_END = datetime(2026, 12, 18, 8, 23, tzinfo=UTC)  # 17:23 KST; strict end.
+BEFORE = datetime(2026, 12, 19, 2, 50, tzinfo=UTC)  # incident floor of 2026-12-18
 SESSION = timedelta(hours=24)
-MIN_REUSE = timedelta(minutes=30)
+MIN_REUSE = timedelta(minutes=10)  # a full refresh takes about two minutes
 MAX_BLOB = 32000
 URL = "https://openapi.koreainvestment.com:9443/oauth2/tokenP"
 
@@ -92,7 +93,9 @@ def wait_until(state):
 def plan(state, at):
     if state["status"] == "ready" and timestamp(state["expires_at"]) - at >= MIN_REUSE:
         return "reuse"
-    if state["status"] in ("baseline", "ready") and at >= wait_until(state):
+    # An unconfirmed reservation is never retried early; after a full day any token it
+    # may have produced has expired, so a new single request is within the daily limit.
+    if at >= wait_until(state):
         return "reserve"
     return "blocked"
 
@@ -122,13 +125,9 @@ def operate(action, blob, key, secret):
         require(plan(state, at) == "reserve")
         reserved = {"version": 1, "app_key_hash": key_id(key), "status": "reserved", "last_attempt": at.isoformat()}
         return {"state": seal(reserved, key, secret)}
+    require(action == "issue" and state["status"] == "reserved" and at >= BEFORE)
     require(timedelta(0) <= at - timestamp(state["last_attempt"]) <= BLOCK)
-    if action == "recover":
-        require(state["status"] == "recovery_reserved" and at < RECOVERY_END)
-        min_remaining = timedelta(hours=17)
-    else:
-        require(action == "issue" and state["status"] == "reserved" and at >= BEFORE)
-        min_remaining = timedelta(hours=23)
+    min_remaining = timedelta(hours=23)
     body = request_token(key, secret)
     token = body["access_token"]
     require(isinstance(token, str) and 0 < len(token) < 12000)
@@ -140,38 +139,8 @@ def operate(action, blob, key, secret):
     return {"state": seal(ready, key, secret), "cache": cache}
 
 
-def make_baseline(last_verified_attempt, key, secret):
-    """One-time initial enrollment, never called by a data collection workflow."""
-    at = timestamp(last_verified_attempt)
-    require(at >= BEFORE - SESSION - BLOCK and at <= now())
-    return seal({"version": 1, "app_key_hash": key_id(key), "status": "baseline",
-                 "last_attempt": at.isoformat()}, key, secret)
-
-
-def make_recovery_reservation(last_verified_attempt, key, secret):
-    """Date-bounded recovery, enabled only via a deliberately selected owner dispatch."""
-    at = now()
-    require(BEFORE - SESSION - BLOCK <= timestamp(last_verified_attempt) <= at < RECOVERY_END)
-    # Daily cooldown starts from the conservative time of this request/reservation
-    # even when the provider returns a previously issued bearer.
-    return seal({"version": 1, "app_key_hash": key_id(key), "status": "recovery_reserved",
-                 "last_attempt": at.isoformat()}, key, secret)
-
-
-def make_import(last_verified_attempt, ciphertext, key, secret):
-    """One-time import of a verifiably current cache, without any provider call."""
-    at = timestamp(last_verified_attempt)
-    require(at >= BEFORE - SESSION - BLOCK and at <= now())
-    cached = cache_doc(ciphertext, key, secret)
-    expires = timestamp(cached["expires_at"])
-    require(expires > now() and at < expires <= at + SESSION + BLOCK)
-    return seal({"version": 1, "app_key_hash": key_id(key), "status": "ready",
-                 "last_attempt": at.isoformat(), "expires_at": expires.isoformat(), "cache": ciphertext},
-                key, secret)
-
 
 def main():
-    # The supervisor intercepts helper stderr; the wrapper additionally suppresses raw exceptions.
     action = sys.argv[1]
     key, secret = (os.environ[k] for k in ("KIS_APP_KEY", "KIS_APP_SECRET"))
     blob = sys.stdin.read(MAX_BLOB + 1)

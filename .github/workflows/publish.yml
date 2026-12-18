@@ -1,0 +1,40 @@
+name: publish
+run-name: publish ${{ inputs.target || github.event.schedule }}
+# The web dispatches target=refresh. Schedules record closes while nobody has the page open.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        options: [refresh, board, kr, us, universe]
+        default: refresh
+  schedule:
+    - cron: "45 6 * * 1-5"    # 15:45 KST, after the Korean close
+    - cron: "20 21 * * 1-5"   # after the US close (16:20 EST / 17:20 EDT)
+    - cron: "30 22 * * 0-4"   # 07:30 KST, index membership refresh
+permissions:
+  contents: read
+concurrency:
+  group: publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.actor == github.repository_owner)
+    runs-on: ubuntu-latest
+    environment: publication
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Collect and publish
+        env:
+          TARGET: ${{ inputs.target || (github.event.schedule == '30 22 * * 0-4' && 'universe') || 'refresh' }}
+          SOURCE_READ: ${{ secrets.SOURCE_READ }}
+          DATA_WRITE: ${{ secrets.DATA_WRITE }}
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python -I -B scripts/publish.py "$TARGET"
