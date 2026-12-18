@@ -24,7 +24,7 @@ BOARD, HEAT, AUTH = "board-data", "market-heatmap", "kis-auth-state"
 SNAP, WORTH = "market--snapshot.json", "networth--history.json"
 MAPS = {"kr": "heatmap-kr.json", "us": "heatmap-us.json", "universe": "universe.json"}
 TARGETS = {"refresh": ("board", "kr", "us"), "board": ("board",), "kr": ("kr",), "us": ("us",),
-           "universe": ("universe",)}
+           "universe": ("universe",), "token": ()}  # token: renew the shared KIS token only
 TIMEOUT = {"board": 540, "kr": 180, "us": 840, "universe": 540}
 SHA = re.compile("[a-f0-9]{40}")
 BLOB = re.compile(r"[A-Za-z0-9_-]+={0,2}")
@@ -93,12 +93,13 @@ class Publisher:
         return commit
 
     # --- private source checkout ------------------------------------------------------
-    def checkout(self):
+    def checkout(self, history=True):
         git(self.root, "init", "-q", "-b", "main")
         # tools.manual refuses to run unless origin is the official private repository.
         git(self.root, "remote", "add", "origin", "https://github.com/" + SOURCE + ".git")
         # Full history: the valuation history replays config/accounts.json changes.
-        git(self.root, "fetch", "--no-tags", self.source, "refs/heads/main", token=self.reader)
+        depth = [] if history else ["--depth=1"]  # token renewal needs only the hash-pinned lock file
+        git(self.root, "fetch", "--no-tags", *depth, self.source, "refs/heads/main", token=self.reader)
         self.pin = git(self.root, "rev-parse", "FETCH_HEAD")
         check(SHA.fullmatch(self.pin))
         git(self.root, "checkout", "-q", "--detach", self.pin)
@@ -229,12 +230,14 @@ def main(target):
     check(reader and writer and reader != writer)
     with tempfile.TemporaryDirectory() as tmp:
         pub = Publisher(Path(tmp), reader, writer)
-        pub.checkout()
+        pub.checkout(history=target != "token")
+        kis = "skipped"
         if target != "universe":
             try:
-                print("kis: " + ("ready" if pub.ensure_token() else "waiting"), flush=True)
+                kis = "ready" if pub.ensure_token() else "waiting"
             except Exception:
-                print("kis: blocked", flush=True)  # an unconfirmed issuance stays reserved, never retried
+                kis = "blocked"  # an unconfirmed issuance stays reserved, never retried
+            print("kis: " + kis, flush=True)
         results = []
         for unit in TARGETS[target]:
             try:
@@ -244,6 +247,7 @@ def main(target):
             print(unit + ": " + status, flush=True)
             results.append(status)
     check(not any(s.startswith("blocked") for s in results))
+    check(target != "token" or kis != "blocked")  # a failed renewal run must not look green
 
 
 if __name__ == "__main__":

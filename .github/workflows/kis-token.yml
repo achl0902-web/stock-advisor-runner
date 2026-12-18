@@ -1,0 +1,34 @@
+name: kis-token
+run-name: kis-token renewal
+# Renews the shared KIS token soon after it expires, so private watchers are not left without one
+# until the next publish run. Most runs only see a valid token ("kis: ready") and change nothing;
+# the one-request-a-day rule and the branch lease in scripts/kis_state.py still apply.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7,37 * * * *"   # every 30 minutes, off the publish minutes (:45, :20, :30)
+permissions:
+  contents: read
+concurrency:
+  group: kis-token
+  cancel-in-progress: false
+jobs:
+  renew:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.actor == github.repository_owner)
+    runs-on: ubuntu-latest
+    environment: publication
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Renew the shared KIS token if its window is open
+        env:
+          SOURCE_READ: ${{ secrets.SOURCE_READ }}
+          DATA_WRITE: ${{ secrets.DATA_WRITE }}
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python -I -B scripts/publish.py token
