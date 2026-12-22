@@ -34,7 +34,8 @@ nothing. A run that hits an error during renewal fails (`kis: blocked`); a close
 1. Checks that `stock-advisor` and `stock-advisor-data` are private, checks out the current
    `stock-advisor` main (full history; the valuation history replays account changes) and
    installs `.github/board.lock` with hashes (in parallel with the checkout; reinstalled if the
-   checked-out lock differs).
+   checked-out lock differs). `publish.yml` keeps the downloaded public wheels (about 53 MB) in the
+   Actions cache; hashes are checked on every install and a missing or damaged cache is downloaded again.
 2. Gets the shared KIS token from the encrypted `kis-auth-state` branch (`scripts/kis_state.py`).
    KIS allows one token a day: a new one is requested only after the current one expires and
    24 hours after the last request, by the single run whose reservation wins the branch lease.
