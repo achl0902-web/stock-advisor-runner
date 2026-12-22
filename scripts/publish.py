@@ -6,6 +6,7 @@ result and pushes a history-less commit to the private data repository with a le
 The public log shows the target and a status word, never collector output.
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import os
@@ -64,6 +65,13 @@ def private_url(name, token):
     return "https://github.com/" + name + ".git"
 
 
+def read_lock(token):
+    req = urllib.request.Request("https://api.github.com/repos/" + SOURCE + "/contents/.github/board.lock?ref=main",
+                                 headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github.raw+json"})
+    with urllib.request.urlopen(req, timeout=15) as res:
+        return res.read()
+
+
 class Publisher:
     def __init__(self, root, reader, writer):
         self.root = root
@@ -99,18 +107,32 @@ class Publisher:
         git(self.root, "remote", "add", "origin", "https://github.com/" + SOURCE + ".git")
         # Full history: the valuation history replays config/accounts.json changes.
         depth = [] if history else ["--depth=1"]  # token renewal needs only the hash-pinned lock file
-        git(self.root, "fetch", "--no-tags", *depth, self.source, "refs/heads/main", token=self.reader)
+        venv = self.work / "venv"
+        (self.work / "home").mkdir(mode=0o700, parents=True)
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], env=clean_env(), check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        # Install from the lock file alone while the history downloads; checked against the checkout below.
+        with ThreadPoolExecutor(1) as pool:
+            fetched = pool.submit(git, self.root, "fetch", "--no-tags", *depth, self.source, "refs/heads/main",
+                                  token=self.reader)
+            early = read_lock(self.reader)
+            self.install(early)
+            fetched.result()
         self.pin = git(self.root, "rev-parse", "FETCH_HEAD")
         check(SHA.fullmatch(self.pin))
         git(self.root, "checkout", "-q", "--detach", self.pin)
         git(self.root, "init", "-q", "--bare", str(self.stage))
-        (self.work / "home").mkdir(mode=0o700, parents=True)
-        venv = self.work / "venv"
-        for args in ([sys.executable, "-m", "venv", str(venv)],
-                     [str(venv / "bin/python"), "-m", "pip", "install", "-q", "--disable-pip-version-check",
-                      "--no-cache-dir", "--only-binary=:all:", "--require-hashes", "-r", ".github/board.lock"]):
-            subprocess.run(args, cwd=self.root, env=clean_env(HOME=str(self.work / "home")), check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        lock = (self.root / ".github/board.lock").read_bytes()
+        if lock != early:  # main moved between the two reads
+            self.install(lock)
+
+    def install(self, lock):
+        path = self.work / "board.lock"
+        path.write_bytes(lock)
+        subprocess.run([sys.executable, "-m", "pip", "--python", str(self.work / "venv/bin/python"), "install", "-q",
+                        "--disable-pip-version-check", "--no-cache-dir", "--only-binary=:all:", "--require-hashes",
+                        "-r", str(path)], cwd=self.work, env=clean_env(HOME=str(self.work / "home")), check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
 
     def child_env(self, **extra):
         env = clean_env(HOME=str(self.work / "home"), TZ="Asia/Seoul", **extra)
