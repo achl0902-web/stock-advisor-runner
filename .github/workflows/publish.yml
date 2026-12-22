@@ -30,25 +30,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
-      # Public packages only. The key is the hash of the private lock file, known after it is read.
-      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
-        id: wheels
-        with:
-          path: ${{ runner.temp }}/wheels
-          key: board-wheels-latest
-          restore-keys: board-wheels-
       - name: Collect and publish
-        id: publish
         env:
-          WHEEL_CACHE: ${{ runner.temp }}/wheels
           TARGET: ${{ inputs.target || (github.event.schedule == '30 22 * * 0-4' && 'universe') || 'refresh' }}
           SOURCE_READ: ${{ secrets.SOURCE_READ }}
           DATA_WRITE: ${{ secrets.DATA_WRITE }}
           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
           KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
         run: python -I -B scripts/publish.py "$TARGET"
-      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
-        if: "!cancelled() && steps.publish.outputs.wheels && steps.wheels.outputs.cache-matched-key != format('board-wheels-{0}', steps.publish.outputs.wheels)"
-        with:
-          path: ${{ runner.temp }}/wheels
-          key: board-wheels-${{ steps.publish.outputs.wheels }}

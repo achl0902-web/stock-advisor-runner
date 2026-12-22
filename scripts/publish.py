@@ -8,12 +8,10 @@ The public log shows the target and a status word, never collector output.
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -131,26 +129,9 @@ class Publisher:
     def install(self, lock):
         path = self.work / "board.lock"
         path.write_bytes(lock)
-        # Restored wheels are only a download shortcut: --require-hashes checks every file again.
-        wheels = Path(os.environ["WHEEL_CACHE"]) if os.environ.get("WHEEL_CACHE") else None
-        if wheels:
-            offline = ["--no-index", "--find-links", str(wheels)]
-            try:
-                self.pip("install", path, *offline)
-            except subprocess.SubprocessError:  # empty, outdated or damaged cache
-                shutil.rmtree(wheels, ignore_errors=True)
-                self.pip("download", path, "-d", str(wheels))
-                self.pip("install", path, *offline)
-            if os.environ.get("GITHUB_OUTPUT"):
-                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
-                    out.write("wheels=" + hashlib.sha256(lock).hexdigest() + "\n")
-        else:
-            self.pip("install", path)
-
-    def pip(self, command, lock, *args):
-        subprocess.run([sys.executable, "-m", "pip", "--python", str(self.work / "venv/bin/python"), command, "-q",
+        subprocess.run([sys.executable, "-m", "pip", "--python", str(self.work / "venv/bin/python"), "install", "-q",
                         "--disable-pip-version-check", "--no-cache-dir", "--only-binary=:all:", "--require-hashes",
-                        "-r", str(lock), *args], cwd=self.work, env=clean_env(HOME=str(self.work / "home")), check=True,
+                        "-r", str(path)], cwd=self.work, env=clean_env(HOME=str(self.work / "home")), check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
 
     def child_env(self, **extra):
