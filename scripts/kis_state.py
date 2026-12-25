@@ -19,7 +19,6 @@ from cryptography.fernet import Fernet
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
 BLOCK = timedelta(minutes=2)
-BEFORE = datetime(2026, 12, 19, 2, 50, tzinfo=UTC)  # incident floor of 2026-12-18
 SESSION = timedelta(hours=24)
 MIN_REUSE = timedelta(minutes=10)  # a full refresh takes about two minutes
 MAX_BLOB = 32000
@@ -84,7 +83,7 @@ def unseal(blob, key, secret):
 
 
 def wait_until(state):
-    earliest = max(BEFORE, timestamp(state["last_attempt"]) + SESSION + BLOCK)
+    earliest = timestamp(state["last_attempt"]) + SESSION + BLOCK
     if state["status"] == "ready":
         earliest = max(earliest, timestamp(state["expires_at"]) + BLOCK)
     return earliest
@@ -125,7 +124,7 @@ def operate(action, blob, key, secret):
         require(plan(state, at) == "reserve")
         reserved = {"version": 1, "app_key_hash": key_id(key), "status": "reserved", "last_attempt": at.isoformat()}
         return {"state": seal(reserved, key, secret)}
-    require(action == "issue" and state["status"] == "reserved" and at >= BEFORE)
+    require(action == "issue" and state["status"] == "reserved")
     require(timedelta(0) <= at - timestamp(state["last_attempt"]) <= BLOCK)
     min_remaining = timedelta(hours=23)
     body = request_token(key, secret)
