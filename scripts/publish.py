@@ -6,7 +6,9 @@ result and pushes a history-less commit to the private data repository with a le
 The public log shows the target and a status word, never collector output.
 """
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
+import copy
 from datetime import datetime, timezone
 import json
 import os
@@ -16,6 +18,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 
 OWNER = "achl0902-web"
@@ -26,7 +30,10 @@ SNAP, WORTH = "market--snapshot.json", "networth--history.json"
 MAPS = {"kr": "heatmap-kr.json", "us": "heatmap-us.json", "universe": "universe.json"}
 TARGETS = {"refresh": ("board", "kr", "us"), "board": ("board",), "kr": ("kr",), "us": ("us",),
            "universe": ("universe",), "token": ()}  # token: renew the shared KIS token only
-TIMEOUT = {"board": 540, "kr": 180, "us": 840, "universe": 540}
+# Seconds per attempt. A board run normally takes 15-25 s; a longer one is waiting on a data source that stopped
+# answering, so it is killed early and started once more.
+TIMEOUT = {"board": (45, 120), "kr": (60, 60), "us": (75, 75), "universe": (540,)}
+STAGE = re.compile("단계: ([a-z_]+)")
 SHA = re.compile("[a-f0-9]{40}")
 BLOB = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 HERE = Path(__file__).resolve().parent
@@ -80,6 +87,8 @@ class Publisher:
         self.reader, self.writer = reader, writer
         self.stage = root / ".git" / "publication.git"  # tools.publication pushes here
         self.work = root / ".git" / "collection-runtime"
+        self.pace = root / ".git" / "kis-pace"  # one KIS call schedule for all units: the limit is per app key
+        self.heat = threading.RLock()  # kr and us share one branch
 
     # --- remote data repository -------------------------------------------------------
     def remote_head(self, branch):
@@ -126,13 +135,35 @@ class Publisher:
         if lock != early:  # main moved between the two reads
             self.install(lock)
 
+    def unit(self, name):
+        """A second checkout of the same commit, so that units can collect at the same time."""
+        other = copy.copy(self)
+        other.root = self.root.parent / name
+        other.root.mkdir(mode=0o700)
+        git(other.root, "init", "-q", "-b", "main")
+        (other.root / ".git/objects/info/alternates").write_text(str(self.root / ".git/objects") + "\n")
+        git(other.root, "remote", "add", "origin", "https://github.com/" + SOURCE + ".git")
+        git(other.root, "checkout", "-q", "--detach", self.pin)
+        other.stage = other.root / ".git" / "publication.git"
+        git(other.root, "init", "-q", "--bare", str(other.stage))
+        token = self.root / ".git/advisor-manual/.kis_token.enc"
+        if token.exists():
+            (other.root / ".git/advisor-manual").mkdir(mode=0o700)
+            (other.root / ".git/advisor-manual/.kis_token.enc").write_bytes(token.read_bytes())
+        return other
+
     def install(self, lock):
         path = self.work / "board.lock"
         path.write_bytes(lock)
-        subprocess.run([sys.executable, "-m", "pip", "--python", str(self.work / "venv/bin/python"), "install", "-q",
-                        "--disable-pip-version-check", "--no-cache-dir", "--only-binary=:all:", "--require-hashes",
-                        "-r", str(path)], cwd=self.work, env=clean_env(HOME=str(self.work / "home")), check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        uv, options = self.work / "uv", dict(cwd=self.work, env=clean_env(HOME=str(self.work / "home")), check=True,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        if not uv.exists():  # uv installs the lock file in about 2 s; pip needs about 7 s
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--target", str(uv), "--no-deps",
+                            "--disable-pip-version-check", "--no-cache-dir", "--only-binary=:all:", "--require-hashes",
+                            "-r", str(HERE / "uv-tool.lock")], **options)
+        subprocess.run([str(uv / "bin/uv"), "pip", "install", "-q", "--no-cache", "--no-config",
+                        "--python", str(self.work / "venv/bin/python"), "--only-binary", ":all:", "--require-hashes",
+                        "-r", str(path)], **options)
 
     def child_env(self, **extra):
         env = clean_env(HOME=str(self.work / "home"), TZ="Asia/Seoul", **extra)
@@ -172,18 +203,29 @@ class Publisher:
 
     # --- collection ---------------------------------------------------------------------
     def collect(self, target):
-        env = self.child_env(ADVISOR_STAGE_SHA=self.pin)
+        ref = "refs/heads/" + (BOARD if target == "board" else HEAT)
+        before = git(self.stage, "rev-parse", ref)
+        for seconds in TIMEOUT[target]:
+            problem = self.attempt(target, seconds)
+            # A child that staged its result and then hung on exit has done its work; validate() still decides.
+            if not problem or git(self.stage, "rev-parse", ref) != before:
+                return None
+        return problem
+
+    def attempt(self, target, seconds):
+        env = self.child_env(ADVISOR_STAGE_SHA=self.pin, KIS_PACE_FILE=str(self.pace))
         for key in ("GITHUB_REPOSITORY", "GITHUB_REF", "GITHUB_EVENT_NAME", "GITHUB_ACTIONS"):
             env[key] = os.environ[key]
         with subprocess.Popen([str(self.work / "venv/bin/python"), "-B", "-m", "tools.manual", target, "--publish"],
                               cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE, start_new_session=True) as child:
             try:
-                _, err = child.communicate(timeout=TIMEOUT[target])
+                _, err = child.communicate(timeout=seconds)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-                return "timeout"
+                _, err = child.communicate()
+                stages = STAGE.findall(err.decode("utf-8", "replace"))
+                return "timeout" + (" at " + stages[-1] if stages else "")
         if child.returncode == 0:
             return None
         # tools.manual prints a fixed Korean reason after "보류:" with no provider output in it.
@@ -192,16 +234,10 @@ class Publisher:
 
     def publish(self, target):
         branch = BOARD if target == "board" else HEAT
-        old = self.fetch(branch)
-        before = read_tree(self.stage, old, branch)
-        if target in ("kr", "us") and set(before[MAPS["universe"]]) == {"built_at"}:
-            # Bootstrap in a separate, leased commit. A market unit may change only its own file.
-            status = self.publish("universe")
-            if status != "published":
+        with self.heat if branch == HEAT else nullcontext():
+            old, before = self.base(target, branch)
+            if old is None:
                 return "blocked (universe initialization failed)"
-            old = self.fetch(branch)
-            before = read_tree(self.stage, old, branch)
-            check(before[MAPS["universe"]].get("schema") == 1)
         problem = self.collect(target)
         if problem:
             return "blocked (" + problem + ")"
@@ -209,8 +245,39 @@ class Publisher:
         if new == old:
             return "unchanged"  # e.g. closed market whose close is already published
         validate(self.stage, before, old, new, target)
-        self.push(branch, old, git(self.stage, "rev-parse", new + "^{tree}"))
+        if branch == BOARD:
+            self.push(branch, old, git(self.stage, "rev-parse", new + "^{tree}"))
+        else:
+            with self.heat:
+                self.push_market(old, new, target)
         return "published"
+
+    def push_market(self, old, new, target):
+        """Put this unit's file on the current branch head: the other market may have published meanwhile."""
+        head = self.fetch(HEAT)
+        other = {"kr": "us", "us": "kr"}.get(target)
+        check(head == old or git(self.stage, "diff", "--name-only", old, head) == MAPS.get(other))
+        rows = {}
+        for rev in (head, new):
+            for row in git(self.stage, "ls-tree", rev).splitlines():
+                path = row.split("\t", 1)[1]
+                if rev == head or path == MAPS[target]:
+                    rows[path] = row
+        tree = git(self.stage, "mktree", input=("\n".join(rows.values()) + "\n").encode("ascii"))
+        self.push(HEAT, head, tree)
+
+    def base(self, target, branch):
+        old = self.fetch(branch)
+        before = read_tree(self.stage, old, branch)
+        if target in ("kr", "us") and set(before[MAPS["universe"]]) == {"built_at"}:
+            # Bootstrap in a separate, leased commit. A market unit may change only its own file.
+            status = self.publish("universe")
+            if status != "published":
+                return None, None
+            old = self.fetch(branch)
+            before = read_tree(self.stage, old, branch)
+            check(before[MAPS["universe"]].get("schema") == 1)
+        return old, before
 
 
 def read_tree(repo, rev, branch):
@@ -273,7 +340,9 @@ def main(target):
     reader, writer = os.environ["SOURCE_READ"], os.environ["DATA_WRITE"]
     check(reader and writer and reader != writer)
     with tempfile.TemporaryDirectory() as tmp:
-        pub = Publisher(Path(tmp), reader, writer)
+        root = Path(tmp) / "main"
+        root.mkdir()
+        pub = Publisher(root, reader, writer)
         pub.checkout(history=target != "token")
         kis = "skipped"
         if target != "universe":
@@ -282,14 +351,19 @@ def main(target):
             except Exception:
                 kis = "blocked"  # an unconfirmed issuance stays reserved, never retried
             print("kis: " + kis, flush=True)
-        results = []
-        for unit in TARGETS[target]:
+
+        def run(unit):
+            begin = time.monotonic()
             try:
-                status = pub.publish(unit)
+                status = (pub if unit == TARGETS[target][0] else pub.unit(unit)).publish(unit)
             except Exception:
                 status = "blocked"  # never print exception text: it may hold paths or responses
-            print(unit + ": " + status, flush=True)
-            results.append(status)
+            print(f"{unit}: {status} ({time.monotonic() - begin:.0f}s)", flush=True)
+            return status
+
+        # All units at once: a slow or stuck source delays only its own unit.
+        with ThreadPoolExecutor(3) as pool:
+            results = [f.result() for f in as_completed([pool.submit(run, unit) for unit in TARGETS[target]])]
     check(not any(s.startswith("blocked") for s in results))
     check(target != "token" or kis != "blocked")  # a failed renewal run must not look green
 
