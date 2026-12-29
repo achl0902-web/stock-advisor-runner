@@ -57,6 +57,8 @@ def utc(value):
 
 
 class Calendar:
+    branch, files = BRANCH, FILES  # disclosures.py publishes another branch the same way
+
     def __init__(self, root, source, data, reader="", writer="", dart=""):
         self.root, self.source, self.data = root, source, data
         self.reader, self.writer, self.dart = reader, writer, dart
@@ -118,18 +120,23 @@ class Calendar:
         return body, git(self.root, "show", "-s", "--format=%cI", self.candidate_sha)
 
     # --- previous publication ----------------------------------------------------------
-    def previous(self):
+    def head(self):
+        """Fetch the published branch head, or None before the first publication."""
         git(self.root, "init", "-q", "--bare", str(self.stage))
-        line = git(self.root, "ls-remote", "--refs", self.data, "refs/heads/" + BRANCH, token=self.writer)
+        ref = "refs/heads/" + self.branch
+        line = git(self.root, "ls-remote", "--refs", self.data, ref, token=self.writer)
         if not line:
-            return None, {}
-        ref = "refs/heads/" + BRANCH
+            return None
         git(self.stage, "fetch", "--no-tags", "--depth=1", self.data, "+" + ref + ":" + ref, token=self.writer)
         old = git(self.stage, "rev-parse", ref)
         check(old == line.split()[0])
         names = git(self.stage, "ls-tree", "--name-only", old).splitlines()
-        check(sorted(names) == sorted(FILES))
-        return old, json.loads(raw(self.stage, "show", old + ":events.json"))
+        check(sorted(names) == sorted(self.files))
+        return old
+
+    def previous(self):
+        old = self.head()
+        return old, json.loads(raw(self.stage, "show", old + ":events.json")) if old else {}
 
     def bootstrap(self):
         """First publication only: start from the calendar the private workflow last wrote, so
@@ -174,16 +181,16 @@ class Calendar:
     # --- publication -----------------------------------------------------------------------
     def push(self, old, files, message):
         rows = []
-        for name in FILES:
+        for name in self.files:
             blob = git(self.stage, "hash-object", "-w", "--stdin", input=files[name])
             rows.append(f"100644 blob {blob}\t{name}\n")
         tree = git(self.stage, "mktree", input="".join(rows).encode())
         commit = git(self.stage, "commit-tree", tree, *(["-p", old] if old else []), "-m", message)
         try:  # no force: refused unless it fast-forwards from what this run read
-            git(self.stage, "push", self.data, commit + ":refs/heads/" + BRANCH, token=self.writer)
+            git(self.stage, "push", self.data, commit + ":refs/heads/" + self.branch, token=self.writer)
         except subprocess.CalledProcessError:
             raise Blocked("push refused") from None
-        line = git(self.root, "ls-remote", "--refs", self.data, "refs/heads/" + BRANCH, token=self.writer)
+        line = git(self.root, "ls-remote", "--refs", self.data, "refs/heads/" + self.branch, token=self.writer)
         check(line.split()[0] == commit)
         return commit
 

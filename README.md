@@ -14,7 +14,7 @@ web ── dispatch publish.yml (target=refresh) ──▶ stock-advisor-runner 
 
 ## What runs
 
-`.github/workflows/publish.yml`, one job at a time (`concurrency: publish`), `.github/workflows/kis-token.yml`, and `.github/workflows/calendar.yml` (below).
+`.github/workflows/publish.yml`, one job at a time (`concurrency: publish`), `.github/workflows/kis-token.yml`, `.github/workflows/calendar.yml` and `.github/workflows/disclosures.yml` (both below).
 
 | target | units | when |
 | --- | --- | --- |
@@ -79,6 +79,27 @@ keeps earlier rows and `last_ok_at`, `unavailable` means no earlier data). A col
 invalid output, a missing lock or a refused push publishes nothing and fails the run; the web
 warns when `manifest.json` is older than 36 hours.
 
+## Disclosures
+
+`.github/workflows/disclosures.yml` (`concurrency: disclosures`, weekdays 08:20, 12:20, 16:20 and 18:50 KST) runs
+`scripts/disclosures.py`, which looks for new DART filings and publishes the `disclosure-watch` branch of
+`stock-advisor-data`:
+
+1. The only personal data this job receives is **stock codes**. It makes a blobless, sparse fetch of `stock-advisor`
+   main: the `advisor/` code, `.github/events.lock`, `config/etf.json` and `config/disclosure_targets.json`. Account,
+   order and plan files are never downloaded. If the target file holds anything but six-character codes the run stops
+   (`blocked (targets are not plain codes)`).
+2. Reads the previous state from the branch. Without one it stops (`blocked (no earlier state)`): starting empty would
+   mark everything already filed as seen.
+3. Installs `.github/events.lock` with hashes and runs `python -m advisor.disclosurewatch <folder>`. The child gets
+   `DART_API_KEY`, the KIS key pair and the shared KIS token (read only), no GitHub token. Its output is discarded.
+4. Publishes `disclosure_state.json`, `etf_watch.json` and a readable `README.md` as one commit on top of the head it
+   read, without force. A result that lost earlier filings is refused.
+
+The log shows only `disclosures: published`, `published (some lookups failed)` or `blocked (reason)`. The last two fail
+the run; failed lookups are retried by the next run, back to the last successful check. Keyword filtering, accounts and
+"handled" marks stay in `stock-advisor`.
+
 ## Settings
 
 Environment `publication` (deployment branch: main):
@@ -86,6 +107,6 @@ Environment `publication` (deployment branch: main):
 - `SOURCE_READ`: fine-grained token, `stock-advisor` only, Contents read.
 - `DATA_WRITE`: fine-grained token, `stock-advisor-data` only, Contents read and write.
 - `KIS_APP_KEY`, `KIS_APP_SECRET`.
-- `DART_API_KEY`: used only by `calendar.yml`.
+- `DART_API_KEY`: used by `calendar.yml` and `disclosures.yml`.
 
-To stop collection, disable the workflow in the Actions tab. To stop token renewal, disable `kis-token`. To stop the calendar, disable `calendar`.
+To stop collection, disable the workflow in the Actions tab. To stop token renewal, disable `kis-token`. To stop the calendar, disable `calendar`. To stop the disclosure check, disable `disclosures`.
