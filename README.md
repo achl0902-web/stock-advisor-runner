@@ -49,7 +49,7 @@ nothing. A run that hits an error during renewal fails (`kis: blocked`); a close
    `us` share a branch: the second one puts its file on top of what the first one published.
    A failed unit keeps the previous data; the other units still publish.
 
-The public log shows only `unit: published | unchanged | blocked (reason)` and the seconds it took. The
+The public log shows only `setup: done`, `unit: published | unchanged | blocked (reason)` and the seconds each took. The
 reason is the fixed text that `tools.manual` prints after `보류:`, or `timeout at <stage>` with the last
 stage name printed after `단계:`; collector output is never printed.
 

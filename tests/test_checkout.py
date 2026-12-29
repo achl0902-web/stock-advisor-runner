@@ -22,7 +22,8 @@ class Checkout(unittest.TestCase):
         with patch.object(p, "private_url", return_value=str(source)):
             pub = p.Publisher(root, "", "")
         installed = []
-        with patch.object(p, "read_lock", return_value=early), patch.object(pub, "install", installed.append):
+        with patch.object(p, "read_lock", return_value=early), patch.object(pub, "install", installed.append), \
+                patch.object(pub, "install_tool"):
             pub.checkout()
         self.assertEqual(pub.pin, p.git(source, "rev-parse", "HEAD"))
         self.assertTrue((pub.work / "venv/bin/python").exists())

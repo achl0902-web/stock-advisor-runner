@@ -82,8 +82,9 @@ def read_lock(token):
 class Publisher:
     def __init__(self, root, reader, writer):
         self.root = root
-        self.source = private_url(SOURCE, reader)
-        self.data = private_url(DATA, writer)
+        with ThreadPoolExecutor(2) as pool:
+            source, data = pool.submit(private_url, SOURCE, reader), pool.submit(private_url, DATA, writer)
+            self.source, self.data = source.result(), data.result()
         self.reader, self.writer = reader, writer
         self.stage = root / ".git" / "publication.git"  # tools.publication pushes here
         self.work = root / ".git" / "collection-runtime"
@@ -118,19 +119,22 @@ class Publisher:
         depth = [] if history else ["--depth=1"]  # token renewal needs only the hash-pinned lock file
         venv = self.work / "venv"
         (self.work / "home").mkdir(mode=0o700, parents=True)
-        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], env=clean_env(), check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        git(self.root, "init", "-q", "--bare", str(self.stage))
         # Install from the lock file alone while the history downloads; checked against the checkout below.
-        with ThreadPoolExecutor(1) as pool:
+        with ThreadPoolExecutor(3) as pool:
             fetched = pool.submit(git, self.root, "fetch", "--no-tags", *depth, self.source, "refs/heads/main",
                                   token=self.reader)
+            tool = pool.submit(self.install_tool)
+            self.auth = pool.submit(self.fetch, AUTH)  # ensure_token() reads the result, or raises its error
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], env=clean_env(), check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
             early = read_lock(self.reader)
+            tool.result()
             self.install(early)
             fetched.result()
         self.pin = git(self.root, "rev-parse", "FETCH_HEAD")
         check(SHA.fullmatch(self.pin))
         git(self.root, "checkout", "-q", "--detach", self.pin)
-        git(self.root, "init", "-q", "--bare", str(self.stage))
         lock = (self.root / ".github/board.lock").read_bytes()
         if lock != early:  # main moved between the two reads
             self.install(lock)
@@ -155,15 +159,19 @@ class Publisher:
     def install(self, lock):
         path = self.work / "board.lock"
         path.write_bytes(lock)
-        uv, options = self.work / "uv", dict(cwd=self.work, env=clean_env(HOME=str(self.work / "home")), check=True,
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
-        if not uv.exists():  # uv installs the lock file in about 2 s; pip needs about 7 s
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--target", str(uv), "--no-deps",
-                            "--disable-pip-version-check", "--no-cache-dir", "--only-binary=:all:", "--require-hashes",
-                            "-r", str(HERE / "uv-tool.lock")], **options)
-        subprocess.run([str(uv / "bin/uv"), "pip", "install", "-q", "--no-cache", "--no-config", "--compile-bytecode",
-                        "--python", str(self.work / "venv/bin/python"), "--only-binary", ":all:", "--require-hashes",
-                        "-r", str(path)], **options)
+        self.quiet([str(self.work / "uv/bin/uv"), "pip", "install", "-q", "--no-cache", "--no-config", "--compile-bytecode",
+                    "--python", str(self.work / "venv/bin/python"), "--only-binary", ":all:", "--require-hashes",
+                    "-r", str(path)])
+
+    def install_tool(self):
+        """uv installs the lock file in about 3 s; pip needs about 7 s."""
+        self.quiet([sys.executable, "-m", "pip", "install", "-q", "--target", str(self.work / "uv"), "--no-deps",
+                    "--disable-pip-version-check", "--no-cache-dir", "--only-binary=:all:", "--require-hashes",
+                    "-r", str(HERE / "uv-tool.lock")])
+
+    def quiet(self, command):
+        subprocess.run(command, cwd=self.work, env=clean_env(HOME=str(self.work / "home")), check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
 
     def child_env(self, **extra):
         env = clean_env(HOME=str(self.work / "home"), TZ="Asia/Seoul", **extra)
@@ -185,7 +193,7 @@ class Publisher:
         return self.push(AUTH, old, tree, parent=old, message="Advance private authentication state")
 
     def ensure_token(self):
-        old = self.fetch(AUTH)
+        old = self.auth.result()
         plan = self.kis("plan", git(self.stage, "show", old + ":state.fernet"))
         if plan["decision"] == "reserve":
             # Only the run whose reservation wins the lease may make the single provider request.
@@ -339,11 +347,13 @@ def main(target):
     os.umask(0o077)
     reader, writer = os.environ["SOURCE_READ"], os.environ["DATA_WRITE"]
     check(reader and writer and reader != writer)
+    started = time.monotonic()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "main"
         root.mkdir()
         pub = Publisher(root, reader, writer)
         pub.checkout(history=target != "token")
+        print(f"setup: done ({time.monotonic() - started:.0f}s)", flush=True)
         kis = "skipped"
         if target != "universe":
             try:
