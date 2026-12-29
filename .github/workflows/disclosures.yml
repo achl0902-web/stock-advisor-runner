@@ -1,0 +1,37 @@
+name: disclosures
+run-name: disclosures ${{ github.event_name }}
+# New DART disclosures for the watched codes, published to the private stock-advisor-data repository.
+# Receives stock codes only; see README.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "20 23 * * 0-4"   # 08:20 KST Mon-Fri
+    - cron: "20 3 * * 1-5"    # 12:20 KST
+    - cron: "20 7 * * 1-5"    # 16:20 KST
+    - cron: "50 9 * * 1-5"    # 18:50 KST
+permissions:
+  contents: read
+concurrency:
+  group: disclosures
+  cancel-in-progress: false
+jobs:
+  disclosures:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.actor == github.repository_owner)
+    runs-on: ubuntu-latest
+    environment: publication
+    timeout-minutes: 20  # collection 10 minutes at most, plus setup
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check disclosures and publish the state
+        env:
+          SOURCE_READ: ${{ secrets.SOURCE_READ }}
+          DATA_WRITE: ${{ secrets.DATA_WRITE }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python -I -B scripts/disclosures.py
