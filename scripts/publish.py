@@ -161,7 +161,7 @@ class Publisher:
             subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--target", str(uv), "--no-deps",
                             "--disable-pip-version-check", "--no-cache-dir", "--only-binary=:all:", "--require-hashes",
                             "-r", str(HERE / "uv-tool.lock")], **options)
-        subprocess.run([str(uv / "bin/uv"), "pip", "install", "-q", "--no-cache", "--no-config",
+        subprocess.run([str(uv / "bin/uv"), "pip", "install", "-q", "--no-cache", "--no-config", "--compile-bytecode",
                         "--python", str(self.work / "venv/bin/python"), "--only-binary", ":all:", "--require-hashes",
                         "-r", str(path)], **options)
 
