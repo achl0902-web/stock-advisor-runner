@@ -34,19 +34,24 @@ nothing. A run that hits an error during renewal fails (`kis: blocked`); a close
 1. Checks that `stock-advisor` and `stock-advisor-data` are private, checks out the current
    `stock-advisor` main (full history; the valuation history replays account changes) and
    installs `.github/board.lock` with hashes (in parallel with the checkout; reinstalled if the
-   checked-out lock differs).
+   checked-out lock differs). The installer is `uv`, itself pinned by hash in `scripts/uv-tool.lock`.
 2. Gets the shared KIS token from the encrypted `kis-auth-state` branch (`scripts/kis_state.py`).
    KIS allows one token a day: a new one is requested only after the current one expires and
    24 hours after the last request, by the single run whose reservation wins the branch lease.
    While the window is closed the log shows `kis: waiting` and collectors fall back or report.
-3. For each unit, runs `python -m tools.manual <unit> --publish` from the private code. The
-   child gets the KIS key pair but no GitHub token and writes into a local bare repository.
+3. Runs `python -m tools.manual <unit> --publish` from the private code for all units at the same
+   time, each in its own checkout. The child gets the KIS key pair but no GitHub token and writes
+   into a local bare repository. The children share one KIS call schedule (`KIS_PACE_FILE`, 18 calls
+   a second in total; the limit of 20 is per app key). A board attempt normally takes 15-25 s; it is
+   killed after 45 s and started once more, so a data source that stops answering cannot hold it.
 4. Validates the result (file allowlist, newer timestamps, board quality, heatmap touches only
-   its own file) and pushes it as a single history-less commit with `--force-with-lease`.
+   its own file) and pushes it as a single history-less commit with `--force-with-lease`. `kr` and
+   `us` share a branch: the second one puts its file on top of what the first one published.
    A failed unit keeps the previous data; the other units still publish.
 
-The public log shows only `unit: published | unchanged | blocked (reason)`. The reason is the
-fixed text that `tools.manual` prints after `보류:`; collector output is never printed.
+The public log shows only `unit: published | unchanged | blocked (reason)` and the seconds it took. The
+reason is the fixed text that `tools.manual` prints after `보류:`, or `timeout at <stage>` with the last
+stage name printed after `단계:`; collector output is never printed.
 
 ## Market calendar
 
