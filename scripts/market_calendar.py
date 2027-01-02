@@ -59,9 +59,9 @@ def utc(value):
 class Calendar:
     branch, files = BRANCH, FILES  # disclosures.py publishes another branch the same way
 
-    def __init__(self, root, source, data, reader="", writer="", dart=""):
+    def __init__(self, root, source, data, reader="", writer="", dart="", fred=""):
         self.root, self.source, self.data = root, source, data
-        self.reader, self.writer, self.dart = reader, writer, dart
+        self.reader, self.writer, self.dart, self.fred = reader, writer, dart, fred
         self.stage = root / ".git" / "calendar.git"
         self.work = root / ".git" / "calendar-runtime"
 
@@ -161,8 +161,8 @@ class Calendar:
 
     def collect(self, out, previous, candidates, candidate_time):
         env = clean_env(HOME=str(self.work / "home"), TZ="Asia/Seoul")
-        if self.dart:
-            env["DART_API_KEY"] = self.dart  # the only secret the collector receives
+        keys = {"DART_API_KEY": self.dart, "FRED_API_KEY": self.fred}
+        env.update({name: key for name, key in keys.items() if key})  # the only secrets the collector receives
         args = [str(self.work / "venv/bin/python"), "-B", "-m", "advisor.events", "--out", str(out),
                 "--previous", str(previous), "--candidates", str(candidates)]
         if candidate_time:
@@ -259,7 +259,7 @@ def main():
     pin = PIN.read_text(encoding="ascii").strip()
     with tempfile.TemporaryDirectory() as tmp:
         cal = Calendar(Path(tmp), private_url(publish.SOURCE, reader), private_url(publish.DATA, writer),
-                       reader, writer, os.environ.get("DART_API_KEY", ""))
+                       reader, writer, os.environ.get("DART_API_KEY", ""), os.environ.get("FRED_API_KEY", ""))
         try:
             cal.run(pin)
             status = "published"

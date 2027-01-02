@@ -29,6 +29,11 @@ window opens, so private watchers reading `kis-auth-state` are without a valid t
 about 30 minutes instead of until the next publish run. Most runs print `kis: ready` and write
 nothing. A run that hits an error during renewal fails (`kis: blocked`); a closed window is `kis: waiting`.
 
+The broker drops all traffic from some GitHub runner addresses for the whole life of the runner (15 of 100
+runners on 2027-01-02: 11 of 12 on AWS, 4 of 88 on Azure). `publish.yml` therefore first opens one connection to the
+broker; a runner that cannot hands over to a new one, which adds about 10 seconds. The third runner runs regardless,
+because the board can still use Yahoo.
+
 `scripts/publish.py`:
 
 1. Checks that `stock-advisor` and `stock-advisor-data` are private, checks out the current
@@ -67,7 +72,7 @@ stage name printed after `단계:`; collector output is never printed.
    (stale after 48 hours). Later pushes to either branch do not affect the run.
 3. Installs `.github/events.lock` with hashes and runs `python -m advisor.events` with the
    previous `events.json` (on the first run, `reports/events.json` of the snapshot). The child
-   gets `DART_API_KEY` only, no GitHub token, and its output is discarded.
+   gets `DART_API_KEY` and `FRED_API_KEY` only, no GitHub token, and its output is discarded.
 4. Publishes `events.json`, `audit.json` (candidate checks), `candidates.json` (the bytes used)
    and `manifest.json` (`approved_source_sha`, `data_sha`, `candidate_sha`,
    `candidate_committed_at`, `previous_commit`, `published_at`, file digests) as one commit whose
@@ -108,5 +113,6 @@ Environment `publication` (deployment branch: main):
 - `DATA_WRITE`: fine-grained token, `stock-advisor-data` only, Contents read and write.
 - `KIS_APP_KEY`, `KIS_APP_SECRET`.
 - `DART_API_KEY`: used by `calendar.yml` and `disclosures.yml`.
+- `FRED_API_KEY`: used by `calendar.yml` for the US jobless claims and ADP release dates. Without it those two sources are marked unavailable.
 
 To stop collection, disable the workflow in the Actions tab. To stop token renewal, disable `kis-token`. To stop the calendar, disable `calendar`. To stop the disclosure check, disable `disclosures`.
